@@ -460,7 +460,7 @@ class MainActivity : Activity() {
                 UpdateChecker.markChecked(app)
                 if (info == null) {
                     if (manual) toast("У вас последняя версия")
-                    return
+                    return@Thread
                 }
                 if (!manual && info.version == UpdateChecker.skipped(app)) {
                     appendLog("Обновление ${info.version} ранее отложено — при новом запуске предлагаю снова")

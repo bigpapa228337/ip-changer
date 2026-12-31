@@ -370,10 +370,6 @@ class IpChangerVpnService : VpnService(), PlatformInterface, CommandServerHandle
             }
         }
         this.listener = null
-        try {
-            listener?.close()
-        } catch (_: Throwable) {
-        }
     }
 
     override fun getInterfaces(): NetworkInterfaceIterator {
@@ -439,10 +435,7 @@ class IpChangerVpnService : VpnService(), PlatformInterface, CommandServerHandle
     override fun startNeighborMonitor(listener: NeighborUpdateListener?) {}
 
     override fun closeNeighborMonitor(listener: NeighborUpdateListener?) {
-        try {
-            listener?.close()
-        } catch (_: Throwable) {
-        }
+        // libbox 1.14.12: у NeighborUpdateListener нет метода close(); просто прекращаем слежение.
     }
 
     override fun createBridge(options: BridgeOptions?): BridgeSession? = null
