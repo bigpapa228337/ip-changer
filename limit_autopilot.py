@@ -1084,6 +1084,13 @@ class AutopilotController:
                 return False
             if self.is_running():
                 return True
+            # Один автопилот на компьютер: CLI-наблюдатель и окно программы не должны
+            # работать одновременно (иначе два сброса IP/перезапуска службы сразу).
+            dd = self.data_dir or default_data_dir()
+            owner = _autopilot_lock_owner(dd)
+            if owner:
+                self.status = f"уже запущен другой автопилот (pid {owner})"
+                return False
             self._stop = threading.Event()
             try:
                 self._ap = build_autopilot(conf, self.data_dir, echo=self.echo, router_reset_fn=router_reset_fn)
@@ -1093,6 +1100,7 @@ class AutopilotController:
             ap, stop = self._ap, self._stop
             self._thread = threading.Thread(target=ap.run_forever, args=(stop,), name="LimitAutopilot", daemon=True)
             self._thread.start()
+            _write_autopilot_lock(dd, os.getpid())
             self.status = "работает"
             return True
 
@@ -1100,10 +1108,13 @@ class AutopilotController:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=2.0)
+        was_running = self._thread is not None
         self._thread = None
         if self._ap is not None:
             self._ap.stop()
         self._ap = None
+        if was_running:
+            _clear_autopilot_lock(self.data_dir or default_data_dir(), os.getpid())
         self.status = "выключен"
 
     def apply_config(self, cfg: dict | None = None, router_reset_fn=None) -> bool:
@@ -1137,6 +1148,38 @@ def _pid_alive(pid: int) -> bool:
         return True
     except Exception:
         return False
+
+
+def _autopilot_lock_path(dd: str) -> str:
+    return os.path.join(dd, "autopilot.pid")
+
+
+def _autopilot_lock_owner(dd: str) -> int:
+    """PID живого процесса-автопилота из autopilot.pid или 0."""
+    try:
+        with open(_autopilot_lock_path(dd), "r", encoding="utf-8") as fh:
+            pid = int((fh.read() or "0").strip() or 0)
+    except Exception:
+        return 0
+    return pid if _pid_alive(pid) else 0
+
+
+def _write_autopilot_lock(dd: str, pid: int) -> None:
+    try:
+        os.makedirs(dd, exist_ok=True)
+        with open(_autopilot_lock_path(dd), "w", encoding="utf-8") as fh:
+            fh.write(str(int(pid)))
+    except Exception:
+        pass
+
+
+def _clear_autopilot_lock(dd: str, pid: int) -> None:
+    try:
+        path = _autopilot_lock_path(dd)
+        if os.path.isfile(path) and open(path, encoding="utf-8").read().strip() == str(int(pid)):
+            os.remove(path)
+    except Exception:
+        pass
 
 
 def _print_status(conf: dict, dd: str) -> None:
@@ -1190,18 +1233,11 @@ def main(argv: list[str] | None = None) -> int:
     if not args.watch:
         ap.print_help()
         return 0
-    lock_path = os.path.join(dd, "autopilot.pid")
-    os.makedirs(dd, exist_ok=True)
-    try:
-        with open(lock_path, "r", encoding="utf-8") as fh:
-            old_pid = int((fh.read() or "0").strip() or 0)
-    except Exception:
-        old_pid = 0
-    if old_pid and old_pid != os.getpid() and _pid_alive(old_pid):
-        print(f"автопилот уже запущен (pid {old_pid})")
+    owner = _autopilot_lock_owner(dd)
+    if owner and owner != os.getpid():
+        print(f"автопилот уже запущен (pid {owner})")
         return 0
-    with open(lock_path, "w", encoding="utf-8") as fh:
-        fh.write(str(os.getpid()))
+    _write_autopilot_lock(dd, os.getpid())
     router_fn = None
     if conf.get("router_first", True):
         timeout = float(conf.get("router_timeout", 240))
@@ -1215,11 +1251,7 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         stop.set()
         autopilot.stop()
-        try:
-            if os.path.isfile(lock_path) and open(lock_path, encoding="utf-8").read().strip() == str(os.getpid()):
-                os.remove(lock_path)
-        except Exception:
-            pass
+        _clear_autopilot_lock(dd, os.getpid())
     return 0
 
 
