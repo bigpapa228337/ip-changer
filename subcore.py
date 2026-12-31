@@ -208,6 +208,90 @@ def _split_hostport(s: str) -> tuple[str | None, int | None]:
         return None, None
 
 
+def _xhttp_transport(q: dict) -> dict:
+    """XHTTP / SplitHTTP из VLESS-ссылки Xray → transport для sing-box-extended.
+
+    Поддерживаются параметры ссылки Xray/Happ: path, host, mode, extra (JSON),
+    xPaddingBytes, xmux, scMaxEachPostBytes, scMinPostsIntervalMs и т. п.
+    Ядро sing-box-extended требует непустой x_padding_bytes (по умолчанию 100-1000).
+    """
+    def num_range(value, default: str = "") -> str:
+        text = str(value or "").strip()
+        if re.fullmatch(r"\d{1,9}(?:-\d{1,9})?", text):
+            return text
+        return default
+
+    mode = str(q.get("mode") or "auto").strip().lower()
+    if mode not in ("auto", "packet-up", "stream-up", "stream-one"):
+        mode = "auto"
+    extra: dict = {}
+    raw_extra = str(q.get("extra") or "").strip()
+    if raw_extra:
+        try:
+            if raw_extra.startswith("{"):
+                parsed = json.loads(raw_extra)
+            else:
+                dec = _b64decode_any(raw_extra)
+                parsed = json.loads(dec.decode("utf-8", "replace")) if dec else {}
+            if isinstance(parsed, dict):
+                extra = parsed
+        except Exception:
+            extra = {}
+
+    def pick(*names):
+        for nm in names:
+            if nm in q and str(q.get(nm) or "").strip() != "":
+                return q.get(nm)
+            if nm in extra and str(extra.get(nm) or "").strip() != "":
+                return extra.get(nm)
+        return ""
+
+    tr: dict = {"type": "xhttp", "path": str(pick("path") or "/")[:400], "mode": mode}
+    if not tr["path"].startswith("/"):
+        tr["path"] = "/" + tr["path"]
+    host = str(pick("host") or "").strip()
+    if host:
+        tr["host"] = host[:253]
+    pad = num_range(pick("xPaddingBytes", "x_padding_bytes"), "100-1000")
+    if pad in ("0", "0-0"):
+        pad = "100-1000"
+    tr["x_padding_bytes"] = pad
+
+    sc_max = str(pick("scMaxEachPostBytes", "sc_max_each_post_bytes") or "").strip()
+    if re.fullmatch(r"\d{1,9}", sc_max) and int(sc_max) > 0:
+        tr["sc_max_each_post_bytes"] = int(sc_max)
+    sc_min = str(pick("scMinPostsIntervalMs", "sc_min_posts_interval_ms") or "").strip()
+    if re.fullmatch(r"\d{1,9}", sc_min):
+        tr["sc_min_posts_interval_ms"] = int(sc_min)
+    method = str(pick("uplinkHttpMethod", "uplink_http_method") or "").strip().upper()
+    if method in ("POST", "PUT", "GET"):
+        tr["uplink_http_method"] = method
+
+    raw_xmux = extra.get("xmux") if isinstance(extra.get("xmux"), dict) else {}
+    xmux: dict = {}
+    # camelCase из Xray extra и snake_case из sing-box-extended
+    for camel, snake, mode_val in (
+        ("maxConcurrency", "max_concurrency", "range"),
+        ("maxConnections", "max_connections", "int"),
+        ("cMaxReuseTimes", "c_max_reuse_times", "int"),
+        ("hMaxRequestTimes", "h_max_request_times", "range"),
+        ("hMaxReusableSecs", "h_max_reusable_secs", "range"),
+        ("hKeepAlivePeriod", "h_keep_alive_period", "int"),
+    ):
+        val = raw_xmux.get(camel, raw_xmux.get(snake, q.get(f"xmux.{camel}", q.get(f"xmux.{snake}", ""))))
+        if mode_val == "range":
+            v = num_range(val)
+            if v:
+                xmux[snake] = v
+        else:
+            sval = str(val or "").strip()
+            if re.fullmatch(r"\d{1,9}", sval):
+                xmux[snake] = int(sval)
+    if xmux:
+        tr["xmux"] = xmux
+    return tr
+
+
 def parse_vless(link: str):
     u = urlsplit(link)
     q = _qdict(u)
@@ -216,8 +300,10 @@ def parse_vless(link: str):
         return None
     sec = q.get("security", "").lower()
     net = (q.get("type") or "tcp").lower()
-    if net in ("xhttp", "splithttp", "kcp", "quic", "http3"):
+    if net in ("kcp", "quic", "http3"):
         return None
+    if net == "splithttp":
+        net = "xhttp"
     ob = {"type": "vless", "tag": "proxy", "server": server, "server_port": port, "uuid": uuid}
     if q.get("flow") in ("xtls-rprx-vision", "xtls-rprx-vision-udp443"):
         ob["flow"] = q["flow"]
@@ -231,6 +317,9 @@ def parse_vless(link: str):
             tls["utls"] = {"enabled": True, "fingerprint": "chrome"}
         if q.get("alpn"):
             tls["alpn"] = [a for a in q["alpn"].split(",") if a]
+        elif net == "xhttp":
+            # XHTTP работает по HTTP/2 (h2) или HTTP/1.1; Xray выбирает h2 автоматически.
+            tls["alpn"] = ["h2", "http/1.1"]
         if sec == "reality":
             if not q.get("pbk"):
                 return None
@@ -249,6 +338,8 @@ def parse_vless(link: str):
         if q.get("host"):
             tr["headers"] = {"Host": q["host"]}
         ob["transport"] = tr
+    elif net == "xhttp":
+        ob["transport"] = _xhttp_transport(q)
     elif net in ("http", "h2"):
         tr = {"type": "http", "path": q.get("path") or "/"}
         if q.get("host"):
@@ -536,7 +627,9 @@ def link_skip_reason(link: str) -> str:
             net = (_qdict(urlsplit(link)).get("type") or "").lower()
         except Exception:
             net = ""
-        if net in ("xhttp", "splithttp", "kcp", "quic", "http3"):
+        if net in ("kcp", "quic", "http3"):
+            return f"{scheme}:{net}"
+        if scheme == "trojan" and net in ("xhttp", "splithttp"):
             return f"{scheme}:{net}"
     return scheme or "?"
 
@@ -726,6 +819,11 @@ def node_priority(meta: dict) -> int:
             return 0
         if sec == "reality" and net == "grpc":
             return 1
+        if net == "xhttp":
+            # VLESS XHTTP поддерживается ядром sing-box-extended; проверяем после Reality TCP/gRPC.
+            return 2 if sec == "reality" else 4
+        if sec == "reality" and net not in ("tcp", "raw", "grpc", "xhttp"):
+            return 2
         if sec == "reality":
             return 2
         if sec == "tls":

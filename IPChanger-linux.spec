@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 # Сборка Linux-версии (запускается в GitHub Actions на ubuntu):
 #   pyinstaller --noconfirm --clean IPChanger-linux.spec
-# Ядро sing-box (bin/sing-box + bin/libcronet.so) в один файл НЕ упаковывается:
+# Ядро sing-box (bin/sing-box) в один файл НЕ упаковывается:
 # оно кладётся рядом установщиком install.sh и получает CAP_NET_ADMIN (setcap),
 # чтобы права сохранялись между автообновлениями.
 import os
@@ -14,6 +14,8 @@ if os.path.isfile(os.path.join(_here, 'assets', 'app.png')):
 
 hiddenimports = [
     'updater',
+    'router_setup',
+    'limit_autopilot',
     'paramiko',
     'bcrypt',
     'nacl',

@@ -14,6 +14,10 @@
   "router_down_cmd": "",
   "router_wan_down_cmd": "",
   "router_wan_up_cmd": "",
+  "router_reset_method": "internet",
+  "router_reboot_cmd": "",
+  "routers": [],
+  "active_router": "",
   "hotkey": "ctrl+alt+r",
   "hotkey_router": "ctrl+alt+w",
   "notifications": true,
@@ -35,5 +39,6 @@
   "probe_timeout_sec": 4.0,
   "update_repo": "",
   "auto_update": true,
-  "update_check_hours": 6
+  "update_check_hours": 6,
+  "autopilot_enabled": true
 }

@@ -37,7 +37,7 @@ except Exception:  # pragma: no cover - в исходниках без build_inf
 
 APP_NAME = "IPChanger"
 APP_TITLE = "IP Changer"
-APP_VERSION = "3.0.0"
+APP_VERSION = "3.1.0"
 MUTEX_NAME = "Local\\IPChanger_SingleInstance_v2"
 HOTKEY_CLASS = "IPChanger.HotkeyWindow.v2"
 HOTKEY_ID = 1
@@ -70,6 +70,16 @@ DEFAULT_CONFIG = {
     # пусто — используются ifdown <wan> / ifup <wan>.
     "router_wan_down_cmd": "",
     "router_wan_up_cmd": "",
+    # Как сбрасывать IP на активном роутере в режиме «Переподключить интернет»:
+    #   "internet" — переподключить WAN (down → пауза → up) — по умолчанию;
+    #   "reboot"   — перезагрузить роутер (помогает, если провайдер/роутер держит тот же IP);
+    #   "auto"     — сначала переподключить WAN, а если IP не изменился — перезагрузить роутер.
+    "router_reset_method": "internet",
+    "router_reboot_cmd": "",
+    # Несколько роутеров: список профилей и id активного. Если список пуст —
+    # создаётся один профиль из полей router_* ниже (обратная совместимость).
+    "routers": [],
+    "active_router": "",
     "hotkey": "ctrl+alt+r",
     "hotkey_router": "ctrl+alt+w",
     "notifications": True,
@@ -108,6 +118,10 @@ DEFAULT_CONFIG = {
     "update_repo": "",
     "auto_update": True,
     "update_check_hours": 6,
+    # Автосброс лимита бесплатной модели OpenCode (DeepSeek V4.1 Flash 1214 Free):
+    # фоновая слежка за логом OpenCode, смена IP (сначала роутер, затем локальный
+    # прокси) и повторная отправка последнего запроса. См. limit_autopilot.py.
+    "autopilot_enabled": True,
 }
 
 ROUTER_DRIVERS = ("keenetic", "openwrt", "ssh", "none")
@@ -116,6 +130,22 @@ ROUTER_DRIVER_LABELS = {
     "openwrt": "OpenWrt / ImmortalWrt (SSH)",
     "ssh": "Другой роутер (SSH-команды)",
     "none": "Без роутера (только ПК)",
+}
+ROUTER_RESET_METHODS = ("internet", "reboot", "auto")
+ROUTER_RESET_LABELS = {
+    "internet": "Переподключение интернета (WAN)",
+    "reboot": "Перезагрузка роутера",
+    "auto": "Переподключение, при том же IP — перезагрузка",
+}
+# Соответствие полей профиля роутера ключам config.json (router_*).
+ROUTER_PROFILE_CFG_KEYS = {
+    "driver": "router_driver", "protocol": "router_protocol", "host": "router_host",
+    "telnet_port": "router_telnet_port", "ssh_port": "router_ssh_port",
+    "ssh_key": "router_ssh_key", "login": "router_login", "password": "router_password",
+    "interface": "router_interface", "wan_interface": "router_wan_interface",
+    "status_cmd": "router_status_cmd", "up_cmd": "router_up_cmd", "down_cmd": "router_down_cmd",
+    "wan_down_cmd": "router_wan_down_cmd", "wan_up_cmd": "router_wan_up_cmd",
+    "reboot_cmd": "router_reboot_cmd", "reset_method": "router_reset_method",
 }
 
 log = logging.getLogger("ipchanger")
@@ -240,6 +270,143 @@ def _as_bool(value, default: bool) -> bool:
     return default
 
 
+def _clean_router_profile(src: dict, idx: int, default_reset: str = "internet") -> dict:
+    """Нормализует один профиль роутера (без секретов в логах)."""
+    src = src if isinstance(src, dict) else {}
+    driver = str(src.get("driver") or "keenetic").strip().lower()
+    if driver not in ROUTER_DRIVERS:
+        driver = "keenetic"
+    protocol = str(src.get("protocol") or "telnet").strip().lower()
+    if protocol not in ("telnet", "ssh"):
+        protocol = "telnet"
+    if driver in ("openwrt", "ssh"):
+        protocol = "ssh"
+    if driver == "none":
+        protocol = "telnet"
+    ports: dict[str, int] = {}
+    for key, default in (("telnet_port", 23), ("ssh_port", 22)):
+        try:
+            ports[key] = max(1, min(65535, int(src.get(key, default))))
+        except Exception:
+            ports[key] = default
+    host = str(src.get("host") or "").strip() or "192.168.1.1"
+    login = str(src.get("login") or "").strip() or "admin"
+    password = str(src.get("password") or "").strip()
+    iface = str(src.get("interface", "Wireguard0") or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", iface):
+        log.warning("Некорректное имя VPN-интерфейса в профиле роутера, использую Wireguard0")
+        iface = "Wireguard0"
+    wan = str(src.get("wan_interface") or "").strip()
+    if wan and not re.fullmatch(r"[A-Za-z0-9_.@-]{1,40}", wan):
+        wan = ""
+    reset = str(src.get("reset_method") or default_reset or "internet").strip().lower()
+    if reset not in ROUTER_RESET_METHODS:
+        reset = "internet"
+    pid = re.sub(r"[^A-Za-z0-9_-]", "", str(src.get("id") or ""))[:32] or f"router{idx + 1}"
+    name = re.sub(r"\s+", " ", str(src.get("name") or "")).strip()[:48] or f"Роутер {idx + 1}"
+    return {
+        "id": pid, "name": name, "driver": driver, "protocol": protocol,
+        "host": host, "telnet_port": ports["telnet_port"], "ssh_port": ports["ssh_port"],
+        "ssh_key": str(src.get("ssh_key") or "").strip(), "login": login, "password": password,
+        "interface": iface, "wan_interface": wan,
+        "status_cmd": str(src.get("status_cmd") or "").strip(),
+        "up_cmd": str(src.get("up_cmd") or "").strip(),
+        "down_cmd": str(src.get("down_cmd") or "").strip(),
+        "wan_down_cmd": str(src.get("wan_down_cmd") or "").strip(),
+        "wan_up_cmd": str(src.get("wan_up_cmd") or "").strip(),
+        "reboot_cmd": str(src.get("reboot_cmd") or "").strip(),
+        "reset_method": reset,
+    }
+
+
+def router_profiles(cfg: dict) -> list[dict]:
+    """Список профилей роутеров из конфига (минимум один — из полей router_*)."""
+    raw = cfg.get("routers")
+    profiles: list[dict] = []
+    seen: set[str] = set()
+    if isinstance(raw, list):
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            p = _clean_router_profile(item, len(profiles),
+                                      str(cfg.get("router_reset_method") or "internet"))
+            base_id, n = p["id"], 2
+            while p["id"] in seen:
+                p["id"] = f"{base_id}_{n}"
+                n += 1
+            seen.add(p["id"])
+            profiles.append(p)
+    if not profiles:
+        legacy = {
+            "id": "router1", "name": "Роутер 1",
+            "driver": cfg.get("router_driver"), "protocol": cfg.get("router_protocol"),
+            "host": cfg.get("router_host"), "telnet_port": cfg.get("router_telnet_port"),
+            "ssh_port": cfg.get("router_ssh_port"), "ssh_key": cfg.get("router_ssh_key"),
+            "login": cfg.get("router_login"), "password": cfg.get("router_password"),
+            "interface": cfg.get("router_interface"), "wan_interface": cfg.get("router_wan_interface"),
+            "status_cmd": cfg.get("router_status_cmd"), "up_cmd": cfg.get("router_up_cmd"),
+            "down_cmd": cfg.get("router_down_cmd"), "wan_down_cmd": cfg.get("router_wan_down_cmd"),
+            "wan_up_cmd": cfg.get("router_wan_up_cmd"), "reboot_cmd": cfg.get("router_reboot_cmd"),
+            "reset_method": cfg.get("router_reset_method"),
+        }
+        profiles = [_clean_router_profile(legacy, 0, str(cfg.get("router_reset_method") or "internet"))]
+    return profiles
+
+
+def router_profile(cfg: dict) -> dict:
+    """Активный профиль роутера."""
+    profiles = router_profiles(cfg)
+    active = str(cfg.get("active_router") or "")
+    for p in profiles:
+        if p["id"] == active:
+            return p
+    return profiles[0]
+
+
+def apply_router_profile(cfg: dict, profile: dict) -> dict:
+    """Делает профиль активным и синхронизирует поля router_* (ими пользуется весь код)."""
+    cfg["active_router"] = profile["id"]
+    for pkey, ckey in ROUTER_PROFILE_CFG_KEYS.items():
+        cfg[ckey] = profile.get(pkey)
+    return cfg
+
+
+def set_active_router(cfg: dict, router_id: str) -> bool:
+    """Переключает активный роутер по id (без запуска сети)."""
+    for p in router_profiles(cfg):
+        if p["id"] == router_id:
+            cfg["routers"] = router_profiles(cfg)
+            apply_router_profile(cfg, p)
+            return True
+    return False
+
+
+def normalize_router_profiles(cfg: dict) -> dict:
+    """Нормализует список роутеров и синхронизирует активный профиль с router_*."""
+    profiles = router_profiles(cfg)
+    active = str(cfg.get("active_router") or "")
+    chosen = next((p for p in profiles if p["id"] == active), profiles[0])
+    cfg["routers"] = profiles
+    return apply_router_profile(cfg, chosen)
+
+
+def update_active_router_profile(cfg: dict) -> dict:
+    """Сохраняет текущие поля router_* в активный профиль списка routers[].
+
+    Нужна после редактирования настроек в окне: иначе normalize_router_profiles()
+    при загрузке затрёт изменения старым профилем из routers[].
+    """
+    profiles = router_profiles(cfg)
+    active = str(cfg.get("active_router") or "")
+    cur = next((p for p in profiles if p["id"] == active), profiles[0])
+    raw = {pkey: cfg.get(ckey) for pkey, ckey in ROUTER_PROFILE_CFG_KEYS.items()}
+    raw["id"] = cur["id"]
+    raw["name"] = cur.get("name") or "Роутер 1"
+    updated = _clean_router_profile(raw, 0, str(cfg.get("router_reset_method") or "internet"))
+    cfg["routers"] = [updated if p["id"] == cur["id"] else p for p in profiles]
+    return apply_router_profile(cfg, updated)
+
+
 def load_config() -> dict:
     cfg = dict(DEFAULT_CONFIG)
     path = config_path()
@@ -265,8 +432,11 @@ def load_config() -> dict:
             cfg[key] = default
     for key in ("router_host", "router_login", "router_password", "router_ssh_key",
                 "router_status_cmd", "router_up_cmd", "router_down_cmd", "update_repo",
-                "router_wan_interface", "router_wan_down_cmd", "router_wan_up_cmd"):
+                "router_wan_interface", "router_wan_down_cmd", "router_wan_up_cmd",
+                "router_reboot_cmd"):
         cfg[key] = str(cfg.get(key) or "").strip()
+    reset_method = str(cfg.get("router_reset_method") or "internet").strip().lower()
+    cfg["router_reset_method"] = reset_method if reset_method in ROUTER_RESET_METHODS else "internet"
     if not cfg["router_host"]:
         cfg["router_host"] = "192.168.1.1"
     if not cfg["router_login"]:
@@ -278,6 +448,8 @@ def load_config() -> dict:
     cfg["router_interface"] = iface
     wan = str(cfg.get("router_wan_interface") or "").strip()
     cfg["router_wan_interface"] = wan if re.fullmatch(r"[A-Za-z0-9_.@-]{1,40}", wan or "") else ""
+    # Несколько роутеров: нормализуем профили и синхронизируем активный с router_*.
+    normalize_router_profiles(cfg)
     for key in ("notifications", "sound", "auto_update"):
         cfg[key] = _as_bool(cfg.get(key), bool(DEFAULT_CONFIG[key]))
     change_mode = str(cfg.get("ip_change_mode") or "router").strip().lower()
@@ -424,12 +596,15 @@ _PROMPT_RE = re.compile(rb"\(config[^)]*\)>\s*$")
 
 
 class RouterTelnet:
-    def __init__(self, host: str, port: int, login: str, password: str, timeout: float = 6.0):
+    def __init__(self, host: str, port: int, login: str, password: str, timeout: float = 6.0,
+                 auth_timeout: float = 8.0):
         self.host = host
         self.port = port
         self.login_name = login
         self.password = password
         self.timeout = timeout
+        # Сколько ждать ответа на этапе входа (Login/Password/приглашение CLI).
+        self.auth_timeout = float(auth_timeout)
         self.sock: socket.socket | None = None
         self.buf = b""
 
@@ -512,11 +687,12 @@ class RouterTelnet:
         except OSError as exc:
             raise RouterError(f"Роутер {self.host}:{self.port} недоступен: {exc}") from exc
         try:
-            self._read_until(b"Login: ", 8.0)
+            auth_to = self.auth_timeout or 8.0
+            self._read_until(b"Login: ", auth_to)
             self._send(self.login_name)
-            self._read_until(b"Password: ", 8.0)
+            self._read_until(b"Password: ", auth_to)
             self._send(self.password)
-            self._read_prompt(8.0)
+            self._read_prompt(auth_to)
         except RouterError:
             self.close()
             raise
@@ -665,8 +841,8 @@ class _KeeneticSSH(RouterSSH):
             time.sleep(0.05)
         raise RouterError("Роутер не ответил (нет приглашения CLI по SSH)")
 
-    def login(self) -> None:
-        self._read_prompt(9.0)
+    def login(self, timeout: float = 9.0) -> None:
+        self._read_prompt(timeout)
 
     def cmd(self, text: str, timeout: float = 8.0) -> str:
         assert self.chan is not None
@@ -959,6 +1135,46 @@ def router_reconnect_wan(cfg: dict, wan: str | None = None) -> tuple[bool, str]:
     except Exception as exc:
         return False, str(exc)[:220]
     log.info("WAN-интерфейс %s переподключён на роутере (%s)", wan, driver)
+    return True, ""
+
+
+def router_reboot(cfg: dict) -> tuple[bool, str]:
+    """Перезагружает роутер (для провайдеров, которые не меняют IP после WAN-переподключения).
+
+    Keenetic/Netcraze: CLI-команда «system reboot» (telnet/SSH).
+    OpenWrt/ImmortalWrt: SSH-команда «reboot» (или router_reboot_cmd).
+    Другой роутер: router_reboot_cmd (по умолчанию «reboot»).
+    Настройки роутера не меняются. Возвращает (успех, текст ошибки).
+    """
+    driver = router_driver(cfg)
+    if driver == "none":
+        return False, "роутер не используется (режим «Только ПК»)"
+    if driver == "keenetic":
+        out = ""
+        try:
+            out = _keenetic_commands(cfg, [("system reboot", 7.0)])[0]
+        except Exception as exc:
+            # При перезагрузке роутер обычно обрывает сессию, не прислав приглашение.
+            log.info("Keenetic: сессия закрылась после команды перезагрузки (%s)", str(exc)[:120])
+        bad = ("not found", "unknown command", "invalid", "error", "failed", "denied", "syntax")
+        if out and any(word in out.lower() for word in bad):
+            return False, f"роутер отклонил команду перезагрузки: {out.strip()[:180]}"
+        log.info("Роутер Keenetic перезагружается по команде (system reboot)")
+        return True, ""
+    cmd = str(cfg.get("router_reboot_cmd") or "").strip()
+    if driver == "openwrt":
+        cmd = cmd or "reboot"
+    if not cmd:
+        cmd = "reboot"
+    try:
+        rc, out, err = _openwrt_exec(cfg, cmd, timeout=9.0)
+    except Exception as exc:
+        # Обрыв SSH сразу после команды reboot — штатное поведение.
+        log.info("SSH: сессия закрылась после команды перезагрузки (%s)", str(exc)[:120])
+        return True, ""
+    if rc != 0 and not (out or "").strip():
+        return False, f"SSH-команда перезагрузки вернула код {rc}: {(err or '').strip()[:160]}"
+    log.info("Роутер перезагружается по SSH-команде (%s)", driver)
     return True, ""
 
 

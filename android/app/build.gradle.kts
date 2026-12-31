@@ -6,8 +6,8 @@ plugins {
 }
 
 // Версия приложения. Должна совпадать с APP_VERSION в common.py и тегом релиза.
-val appVersionName = "3.0.0"
-val appVersionCode = 30000
+val appVersionName = "3.1.0"
+val appVersionCode = 30100
 
 android {
     namespace = "ru.ipchanger.app"

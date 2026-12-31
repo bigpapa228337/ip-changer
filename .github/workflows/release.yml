@@ -10,7 +10,11 @@ permissions:
   contents: write
 
 env:
-  SINGBOX_VERSION: "1.14.12"
+  # sing-box-extended (XHTTP / SplitHTTP + всё из sing-box 1.14): shtorm-7/sing-box-extended
+  SINGBOX_EXT_TAG: "v1.14.10-extended-2.7.6"
+  SINGBOX_EXT_NAME: "sing-box-1.14.10-extended-2.7.6"
+  SINGBOX_EXT_SHA256_WIN: "09177788088dae87eee6bd20b6d4a663c14d3c8ff72f9bc18f28536c6b08bb5e"
+  SINGBOX_EXT_SHA256_LINUX: "652dd5e764913a6b153f085d4e2a1ffad50f6843c2756116c2a4d78f7dfa1675"
   WINTUN_VERSION: "0.14.1"
   LIBBOX_VERSION: "1.14.12"
 
@@ -57,18 +61,21 @@ jobs:
           python-version: "3.12"
       - name: Install dependencies
         run: python -m pip install --upgrade pip pyinstaller pillow pystray paramiko
-      - name: Download sing-box and wintun
+      - name: Download sing-box-extended and wintun
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force -Path bin, dl | Out-Null
-          $sbUrl = "https://github.com/SagerNet/sing-box/releases/download/v$env:SINGBOX_VERSION/sing-box-$env:SINGBOX_VERSION-windows-amd64.zip"
+          $sbUrl = "https://github.com/shtorm-7/sing-box-extended/releases/download/$env:SINGBOX_EXT_TAG/$env:SINGBOX_EXT_NAME-windows-amd64.zip"
           Invoke-WebRequest -Uri $sbUrl -OutFile dl/sing-box-win.zip
+          $hash = (Get-FileHash dl/sing-box-win.zip -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne $env:SINGBOX_EXT_SHA256_WIN) { throw "SHA256 sing-box-extended (win) не совпал: $hash" }
           Expand-Archive dl/sing-box-win.zip -DestinationPath dl/sb -Force
           $root = Get-ChildItem dl/sb -Directory | Select-Object -First 1
-          Copy-Item (Join-Path $root.FullName "sing-box.exe") bin/sing-box.exe
-          Copy-Item (Join-Path $root.FullName "libcronet.dll") bin/libcronet.dll
-          Copy-Item (Join-Path $root.FullName "LICENSE") bin/LICENSE-sing-box.txt
+          if ($root) { $base = $root.FullName } else { $base = "dl/sb" }
+          Copy-Item (Join-Path $base "sing-box.exe") bin/sing-box.exe
+          $lic = Get-ChildItem dl/sb -Recurse -Filter LICENSE | Select-Object -First 1
+          if ($lic) { Copy-Item $lic.FullName bin/LICENSE-sing-box.txt }
           Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-$env:WINTUN_VERSION.zip" -OutFile dl/wintun.zip
           Expand-Archive dl/wintun.zip -DestinationPath dl/wintun -Force
           Copy-Item "dl/wintun/wintun/bin/amd64/wintun.dll" bin/wintun.dll
@@ -76,18 +83,29 @@ jobs:
       - name: build_info.py
         shell: bash
         run: echo "UPDATE_REPO = \"${GITHUB_REPOSITORY}\"" > build_info.py
-      - name: Build exe
+      - name: Build IPChanger.exe
         run: python -m PyInstaller --noconfirm --clean IPChanger.spec
-      - name: Rename artifact
+      - name: Build installer (IPChanger-Setup)
+        run: python build_installer.py
+      - name: Prepare release files
         shell: pwsh
         run: |
-          $name = "IPChanger-${{ needs.meta.outputs.version }}-windows-x64.exe"
-          Move-Item dist/IPChanger.exe "dist/$name" -Force
-          Get-Item "dist/$name" | Format-List Name, Length
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ needs.meta.outputs.version }}"
+          Move-Item dist/IPChanger.exe "dist/IPChanger-$ver-windows-x64.exe" -Force
+          Copy-Item "dist/IPChanger-$ver-windows-x64.exe" dist/IPChanger-windows-x64.exe -Force
+          if (-not (Test-Path "dist/IPChanger-Setup-$ver.exe")) { throw "Нет установщика" }
+          if (-not (Test-Path "dist/IPChanger-Setup.exe")) { throw "Нет алиаса установщика" }
+          # в установщик не должен попасть личный конфиг
+          Get-ChildItem dist | Format-Table Name, Length
       - uses: actions/upload-artifact@v4
         with:
           name: windows
-          path: dist/IPChanger-*-windows-x64.exe
+          path: |
+            dist/IPChanger-*-windows-x64.exe
+            dist/IPChanger-windows-x64.exe
+            dist/IPChanger-Setup-*.exe
+            dist/IPChanger-Setup.exe
           if-no-files-found: error
 
   linux:
@@ -104,17 +122,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y python3-tk tk libtk8.6 libtcl8.6
           python -m pip install --upgrade pip pyinstaller pillow paramiko
-      - name: Download sing-box (linux-amd64, glibc)
+      - name: Download sing-box-extended (linux-amd64, glibc)
         run: |
           set -e
           mkdir -p bin dl
-          URL="https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VERSION}/sing-box-${SINGBOX_VERSION}-linux-amd64.tar.gz"
+          URL="https://github.com/shtorm-7/sing-box-extended/releases/download/${SINGBOX_EXT_TAG}/${SINGBOX_EXT_NAME}-linux-amd64-glibc.tar.gz"
           curl -fsSL -o dl/sing-box.tar.gz "$URL"
+          echo "${SINGBOX_EXT_SHA256_LINUX}  dl/sing-box.tar.gz" | sha256sum -c -
           tar -xzf dl/sing-box.tar.gz -C dl
-          root=$(ls -d dl/sing-box-*/ | head -n1)
-          cp "$root/sing-box" bin/sing-box
-          cp "$root/libcronet.so" bin/libcronet.so
-          cp "$root/LICENSE" bin/LICENSE-sing-box.txt
+          SB=$(find dl -type f -name sing-box | head -n1)
+          if [ -z "$SB" ]; then echo "В архиве нет sing-box"; find dl -maxdepth 3; exit 1; fi
+          cp "$SB" bin/sing-box
+          LIC=$(find dl -type f -name LICENSE | head -n1)
+          if [ -n "$LIC" ]; then cp "$LIC" bin/LICENSE-sing-box.txt; fi
           chmod +x bin/sing-box
           ls -l bin
       - name: build_info.py
@@ -129,17 +149,20 @@ jobs:
           rm -rf "dist/$NAME"
           mkdir -p "dist/$NAME/bin" "dist/$NAME/assets"
           cp dist/IPChanger "dist/$NAME/IPChanger"
-          cp bin/sing-box bin/libcronet.so bin/LICENSE-sing-box.txt "dist/$NAME/bin/"
+          cp bin/sing-box bin/LICENSE-sing-box.txt "dist/$NAME/bin/"
           cp assets/app.ico "dist/$NAME/assets/"
           if [ -f assets/app.png ]; then cp assets/app.png "dist/$NAME/assets/"; fi
           cp install.sh IPChanger.desktop README.txt "dist/$NAME/"
           chmod +x "dist/$NAME/install.sh" "dist/$NAME/IPChanger" "dist/$NAME/bin/sing-box"
           tar -C dist -czf "dist/$NAME.tar.gz" "$NAME"
-          ls -l "dist/$NAME.tar.gz"
+          cp "dist/$NAME.tar.gz" "dist/IPChanger-linux-x64.tar.gz"
+          ls -l "dist/IPChanger-${VER}-linux-x64.tar.gz" dist/IPChanger-linux-x64.tar.gz
       - uses: actions/upload-artifact@v4
         with:
           name: linux
-          path: dist/IPChanger-*-linux-x64.tar.gz
+          path: |
+            dist/IPChanger-*-linux-x64.tar.gz
+            dist/IPChanger-linux-x64.tar.gz
           if-no-files-found: error
 
   android:
@@ -186,11 +209,14 @@ jobs:
           gradle -p android assembleRelease --no-daemon -PupdateRepo="${GITHUB_REPOSITORY}"
           APK=$(ls android/app/build/outputs/apk/release/*.apk | head -n1)
           cp "$APK" "IPChanger-${{ needs.meta.outputs.version }}-android.apk"
-          ls -l "IPChanger-${{ needs.meta.outputs.version }}-android.apk"
+          cp "$APK" "IPChanger-android.apk"
+          ls -l "IPChanger-${{ needs.meta.outputs.version }}-android.apk" IPChanger-android.apk
       - uses: actions/upload-artifact@v4
         with:
           name: android
-          path: IPChanger-*-android.apk
+          path: |
+            IPChanger-*-android.apk
+            IPChanger-android.apk
           if-no-files-found: error
 
   release:
@@ -210,30 +236,49 @@ jobs:
           set -e
           cd dist
           ls -la
-          sha256sum IPChanger-* > SHA256SUMS.txt
-          cat SHA256SUMS.txt
           python3 - <<'PY'
-          import datetime, glob, hashlib, json, os
+          import datetime, hashlib, json, os
+
           ver = os.environ["VERSION"]
           tag = os.environ["TAG"]
+
+          def info(name):
+              if not os.path.isfile(name):
+                  raise SystemExit("Нет файла релиза: " + name)
+              return {"name": name, "url": name,
+                      "sha256": hashlib.sha256(open(name, "rb").read()).hexdigest(),
+                      "size": os.path.getsize(name)}
+
+          assets = {
+              "windows": info("IPChanger-%s-windows-x64.exe" % ver),
+              "installer": info("IPChanger-Setup-%s.exe" % ver),
+              "linux": info("IPChanger-%s-linux-x64.tar.gz" % ver),
+              "android": info("IPChanger-%s-android.apk" % ver),
+              "windows_stable": info("IPChanger-windows-x64.exe"),
+              "installer_stable": info("IPChanger-Setup.exe"),
+              "linux_stable": info("IPChanger-linux-x64.tar.gz"),
+              "android_stable": info("IPChanger-android.apk"),
+          }
+          names = sorted(set(a["name"] for a in assets.values()))
+          with open("SHA256SUMS.txt", "w", encoding="utf-8") as fh:
+              for n in names:
+                  fh.write("%s  %s\n" % (hashlib.sha256(open(n, "rb").read()).hexdigest(), n))
+          print(open("SHA256SUMS.txt", encoding="utf-8").read())
+
           notes = ""
           for cand in ("RELEASE_NOTES.md", "../RELEASE_NOTES.md"):
               if os.path.isfile(cand):
                   notes = open(cand, encoding="utf-8").read().strip()
                   break
-          assets = {}
-          def entry(pattern, key):
-              files = glob.glob(pattern)
-              if not files:
-                  return
-              p = files[0]
-              h = hashlib.sha256(open(p, "rb").read()).hexdigest()
-              assets[key] = {"name": os.path.basename(p), "url": os.path.basename(p), "sha256": h, "size": os.path.getsize(p)}
-          entry("IPChanger-%s-windows-x64.exe" % ver, "windows")
-          entry("IPChanger-%s-linux-x64.tar.gz" % ver, "linux")
-          entry("IPChanger-%s-android.apk" % ver, "android")
           now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-          data = {"version": ver, "tag": tag, "notes": notes or ("IP Changer " + ver), "published_at": now, "assets": assets}
+          data = {
+              "version": ver,
+              "tag": tag,
+              "notes": notes or ("IP Changer " + ver),
+              "published_at": now,
+              "html_url": "https://github.com/%s/releases/tag/%s" % (os.environ.get("GITHUB_REPOSITORY", ""), tag),
+              "assets": assets,
+          }
           open("latest.json", "w", encoding="utf-8").write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
           print(open("latest.json", encoding="utf-8").read())
           PY

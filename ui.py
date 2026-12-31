@@ -20,6 +20,7 @@ import tkinter.font as tkfont
 from tkinter import messagebox, ttk
 
 import common
+import router_setup
 import updater
 from common import (
     APP_NAME,
@@ -167,11 +168,16 @@ class App:
         self._settings_vars: dict = {}
         self._settings_widgets: dict = {}
         self._settings_check_label = None
+        self._settings_busy = False
+        self._router_autoconfig_running = False
+        self._router_autoconfig_tried = False
         self._update_dialog: tk.Toplevel | None = None
         self._update_dialog_widgets: dict = {}
         self._update_checking = False
         self._update_installing = False
         self._update_info: dict | None = None
+        # Автосброс лимита OpenCode (limit_autopilot.AutopilotController)
+        self._autopilot = None
         self._icon_photo = None
         self.state = dict(backend.snapshot())
         self.state.setdefault("server_label", "")
@@ -1091,6 +1097,10 @@ class App:
             self._on_update_launch_failed(data)
         elif kind == "settings_check":
             self._on_settings_check(data)
+        elif kind == "router_setup":
+            self._on_router_setup(data)
+        elif kind == "router_autoconfig":
+            self._on_router_autoconfig(data)
 
     def _handle_tray(self, action: str) -> None:
         if action == "show":
@@ -1196,6 +1206,8 @@ class App:
         self._settings_vars = {}
         self._settings_widgets = {}
         self._settings_check_label = None
+        self._settings_busy = False
+        self._settings_sync = None
         if win is not None:
             try:
                 win.destroy()
@@ -1308,10 +1320,22 @@ class App:
         rc.pack(fill="x", padx=16, pady=(0, 8))
         tk.Label(rc, text="РОУТЕР", bg=CARD, fg=MUTED, font=(FONT, 10, "bold"),
                  anchor="w").pack(fill="x", pady=(0, 4))
-        v["driver_label"] = tk.StringVar(value=key_to_label.get(common.router_driver(cfg),
-                                                                key_to_label["keenetic"]))
+        key_now = common.router_driver(cfg)
+        host_now = str(cfg.get("router_host") or "").strip()
+        if not host_now or (host_now == common.DEFAULT_CONFIG["router_host"]
+                            and not cfg.get("router_password")):
+            # Первый запуск: сразу подставляем реальный шлюз (роутер) из сети.
+            try:
+                gw = router_setup.default_gateways()
+            except Exception:
+                gw = []
+            if gw:
+                host_now = gw[0]
+        if not host_now:
+            host_now = "192.168.1.1"
+        v["driver_label"] = tk.StringVar(value=key_to_label.get(key_now, key_to_label["keenetic"]))
         v["protocol"] = tk.StringVar(value=common.router_protocol(cfg))
-        v["host"] = tk.StringVar(value=str(cfg.get("router_host") or "192.168.1.1"))
+        v["host"] = tk.StringVar(value=host_now)
         v["iface"] = tk.StringVar(value=str(cfg.get("router_interface") or "Wireguard0"))
         v["wan"] = tk.StringVar(value=str(cfg.get("router_wan_interface") or ""))
         v["login"] = tk.StringVar(value=str(cfg.get("router_login") or "admin"))
@@ -1322,44 +1346,124 @@ class App:
         v["status_cmd"] = tk.StringVar(value=str(cfg.get("router_status_cmd") or ""))
         v["up_cmd"] = tk.StringVar(value=str(cfg.get("router_up_cmd") or ""))
         v["down_cmd"] = tk.StringVar(value=str(cfg.get("router_down_cmd") or ""))
+        v["wan_down_cmd"] = tk.StringVar(value=str(cfg.get("router_wan_down_cmd") or ""))
+        v["wan_up_cmd"] = tk.StringVar(value=str(cfg.get("router_wan_up_cmd") or ""))
+        v["reboot_cmd"] = tk.StringVar(value=str(cfg.get("router_reboot_cmd") or ""))
+        v["found"] = tk.StringVar(value="")
+        v["_found_map"] = {}
+        v["_found_ips"] = []
+        reset_now = str(cfg.get("router_reset_method") or "internet")
+        if reset_now not in common.ROUTER_RESET_METHODS:
+            reset_now = "internet"
+        v["reset_label"] = tk.StringVar(value=common.ROUTER_RESET_LABELS[reset_now])
 
-        wd["driver"] = add_combo(rc, "Тип роутера", v["driver_label"],
-                                 [key_to_label[k] for k in common.ROUTER_DRIVERS])
-        wd["protocol"] = add_combo(rc, "Протокол управления", v["protocol"], ["telnet", "ssh"])
-        wd["host"] = add_entry(rc, "Адрес роутера", v["host"])
-        wd["iface"] = add_entry(rc, "VPN-интерфейс", v["iface"])
-        wd["wan"] = add_entry(rc, "WAN-интерфейс (для «Переподключить интернет»)", v["wan"])
+        # 1) Поиск роутера и автонастройка — пользователю нужны только логин и пароль.
+        find_row = tk.Frame(rc, bg=CARD)
+        find_row.pack(fill="x", pady=(0, 4))
+        find_btn = tk.Button(find_row, text="🔍 Найти роутер и настроить", command=self._settings_find_router,
+                             bg=ACCENT, fg="#FFFFFF", activebackground=ACCENT_HOVER,
+                             activeforeground="#FFFFFF", disabledforeground="#8B93C7", relief="flat",
+                             bd=0, font=(FONT, 10, "bold"), padx=14, pady=5, cursor="hand2",
+                             highlightthickness=0)
+        find_btn.pack(side="left")
+        self._settings_check_label = tk.Label(find_row, text="", bg=CARD, fg=CYAN, font=(FONT, 10),
+                                              anchor="w", justify="left", wraplength=self.P(330))
+        self._settings_check_label.pack(side="left", padx=(12, 0), fill="x", expand=True)
+        wd["find_btn"] = find_btn
+
+        found_row = tk.Frame(rc, bg=CARD)
+        found_row.pack(fill="x", pady=3)
+        tk.Label(found_row, text="Найденные роутеры", bg=CARD, fg=TEXT_SOFT, width=27, anchor="w",
+                 font=(FONT, 10)).pack(side="left")
+        found_cb = ttk.Combobox(found_row, textvariable=v["found"], values=[], state="disabled",
+                                style="Dark.TCombobox", font=(FONT, 10))
+        found_cb.pack(side="left", fill="x", expand=True)
+        wd["found"] = found_cb
+
+        def on_found_pick(_event=None):
+            ip = (v.get("_found_map") or {}).get(v["found"].get(), "")
+            if ip:
+                v["host"].set(ip)
+                info = (v.get("_found_info") or {}).get(ip) or {}
+                hint = router_setup.router_label(info) if info else ip
+                lbl = self._settings_check_label
+                if lbl is not None:
+                    try:
+                        lbl.configure(text=f"Выбран {hint}. Введите логин и пароль, затем «Проверить связь и настроить».",
+                                      fg=CYAN)
+                    except tk.TclError:
+                        pass
+
+        found_cb.bind("<<ComboboxSelected>>", on_found_pick)
+
+        wd["host"] = add_entry(rc, "Адрес роутера (IP)", v["host"])
         wd["login"] = add_entry(rc, "Логин", v["login"])
-        wd["password"] = add_entry(rc, "Пароль (или пароль ключа)", v["password"], show="•")
-        wd["telnet_port"] = add_entry(rc, "Telnet-порт (Keenetic)", v["telnet_port"])
-        wd["ssh_port"] = add_entry(rc, "SSH-порт", v["ssh_port"])
-        wd["ssh_key"] = add_entry(rc, "SSH-ключ (путь, необязательно)", v["ssh_key"])
-        wd["status_cmd"] = add_entry(rc, "Команда статуса (SSH)", v["status_cmd"])
-        wd["up_cmd"] = add_entry(rc, "Команда включения (SSH)", v["up_cmd"])
-        wd["down_cmd"] = add_entry(rc, "Команда выключения (SSH)", v["down_cmd"])
+        wd["password"] = add_entry(rc, "Пароль", v["password"], show="•")
+        tk.Label(rc, text=("Нажмите «Найти роутер и настроить» — программа сама найдёт роутер в сети, "
+                           "определит его тип, VPN- и WAN-интерфейс. Нужны только логин и пароль; "
+                           "IP подставляется автоматически."),
+                 bg=CARD, fg=MUTED, font=(FONT, 9), anchor="w", justify="left",
+                 wraplength=self.P(530)).pack(fill="x", pady=(4, 0))
 
-        tk.Label(rc, text=("Keenetic/Netcraze — telnet (порт 23) или SSH, интерфейс как в веб-интерфейсе "
-                           "(например Wireguard0). OpenWrt/ImmortalWrt — SSH, имя интерфейса из "
-                           "/etc/config/network (например wg0). «Другой роутер» — свои SSH-команды: статус "
-                           "должен выводить up/down, on/off, 1/0 или JSON с \"up\".\n"
-                           "WAN-интерфейс — для главного способа «Переподключить интернет» (переподключение "
-                           "интернета на роутере без VPN, одной попыткой). Пусто — определить автоматически "
-                           "(Keenetic: ISP, OpenWrt: wan). Программа не меняет настройки роутера (WAN, ключи, "
-                           "конфиг VPN) — только включает/выключает интерфейсы и переподключает интернет."),
+        adv_state = {"open": False}
+        adv_btn = tk.Button(rc, text="▸ Дополнительные настройки (тип, интерфейсы, порты, сброс IP)",
+                            command=lambda: toggle_adv(), bg=CARD, fg=TEXT_SOFT,
+                            activebackground=CARD_HI, activeforeground=GOLD_SOFT, relief="flat", bd=0,
+                            font=(FONT, 9, "bold"), anchor="w", padx=0, pady=4, cursor="hand2",
+                            highlightthickness=0)
+        adv_btn.pack(fill="x", pady=(6, 0))
+        wd["adv_btn"] = adv_btn
+        adv = tk.Frame(rc, bg=CARD)
+
+        wd["driver"] = add_combo(adv, "Тип роутера", v["driver_label"],
+                                 [key_to_label[k] for k in common.ROUTER_DRIVERS])
+        wd["protocol"] = add_combo(adv, "Протокол управления", v["protocol"], ["telnet", "ssh"])
+        wd["iface"] = add_entry(adv, "VPN-интерфейс", v["iface"])
+        wd["wan"] = add_entry(adv, "WAN-интерфейс (для сброса интернета)", v["wan"])
+        wd["reset_method"] = add_combo(adv, "Сброс IP на роутере", v["reset_label"],
+                                       [common.ROUTER_RESET_LABELS[k] for k in common.ROUTER_RESET_METHODS])
+        wd["telnet_port"] = add_entry(adv, "Telnet-порт (Keenetic)", v["telnet_port"])
+        wd["ssh_port"] = add_entry(adv, "SSH-порт", v["ssh_port"])
+        wd["ssh_key"] = add_entry(adv, "SSH-ключ (путь, необязательно)", v["ssh_key"])
+        wd["status_cmd"] = add_entry(adv, "Команда статуса (SSH)", v["status_cmd"])
+        wd["up_cmd"] = add_entry(adv, "Команда включения (SSH)", v["up_cmd"])
+        wd["down_cmd"] = add_entry(adv, "Команда выключения (SSH)", v["down_cmd"])
+        wd["wan_down_cmd"] = add_entry(adv, "Команда WAN down (SSH)", v["wan_down_cmd"])
+        wd["wan_up_cmd"] = add_entry(adv, "Команда WAN up (SSH)", v["wan_up_cmd"])
+        wd["reboot_cmd"] = add_entry(adv, "Команда перезагрузки (SSH)", v["reboot_cmd"])
+
+        tk.Label(adv, text=("Keenetic/Netcraze — telnet (порт 23) или SSH, интерфейс как в веб-интерфейсе "
+                            "(например Wireguard0). OpenWrt/ImmortalWrt — SSH, имя интерфейса из "
+                            "/etc/config/network (например wg0). «Другой роутер» — свои SSH-команды: статус "
+                            "должен выводить up/down, on/off, 1/0 или JSON с \"up\".\n"
+                            "Сброс IP: «Переподключение интернета» — одно переподключение WAN; «Перезагрузка "
+                            "роутера» — если провайдер возвращает тот же IP; «Переподключение, при том же IP — "
+                            "перезагрузка» — авто. WAN-интерфейс можно оставить пустым (Keenetic: определится "
+                            "сам, OpenWrt: wan). Программа не меняет настройки роутера (WAN, ключи, конфиг VPN) — "
+                            "только включает/выключает интерфейсы, переподключает WAN и перезагружает роутер."),
                  bg=CARD, fg=MUTED, font=(FONT, 9), anchor="w", justify="left",
                  wraplength=self.P(530)).pack(fill="x", pady=(8, 0))
 
         chk_row = tk.Frame(rc, bg=CARD)
-        chk_row.pack(fill="x", pady=(8, 0))
-        chk_btn = tk.Button(chk_row, text="Проверить связь с роутером", command=self._settings_check_router,
+        chk_row.pack(fill="x", pady=(6, 0))
+        chk_btn = tk.Button(chk_row, text="Проверить связь и настроить", command=self._settings_check_router,
                             bg=CARD_HI, fg=TEXT, activebackground="#243066", activeforeground=GOLD_SOFT,
                             disabledforeground="#5F6E9E", relief="flat", bd=0, font=(FONT, 10, "bold"),
                             padx=14, pady=5, cursor="hand2", highlightthickness=0)
         chk_btn.pack(side="left")
-        self._settings_check_label = tk.Label(chk_row, text="", bg=CARD, fg=CYAN, font=(FONT, 10),
-                                              anchor="w", justify="left", wraplength=self.P(330))
-        self._settings_check_label.pack(side="left", padx=(12, 0), fill="x", expand=True)
+        tk.Label(chk_row, text="Вход по логину и паролю, определение интерфейсов и проверка VPN.",
+                 bg=CARD, fg=MUTED, font=(FONT, 9), anchor="w").pack(side="left", padx=(12, 0))
         wd["check_btn"] = chk_btn
+
+        def toggle_adv(force_open: bool | None = None) -> None:
+            want = (not adv_state["open"]) if force_open is None else bool(force_open)
+            adv_state["open"] = want
+            if want:
+                adv.pack(fill="x", pady=(2, 0))
+                adv_btn.configure(text="▾ Дополнительные настройки (скрыть)")
+            else:
+                adv.pack_forget()
+                adv_btn.configure(text="▸ Дополнительные настройки (тип, интерфейсы, порты, сброс IP)")
 
         # --- карточка резервной подписки ---
         rc2 = tk.Frame(inner, bg=CARD, highlightbackground=CARD_BORDER, highlightthickness=1, padx=16, pady=10)
@@ -1372,6 +1476,24 @@ class App:
         tk.Label(rc2, text=("Используется только если бесплатные серверы не сработали. Вставьте ссылку "
                             "подписки из Happ (несколько ссылок — через пробел). Ссылка хранится только "
                             "в вашем config.json и не попадает в логи. Пусто — резерв не используется."),
+                 bg=CARD, fg=MUTED, font=(FONT, 9), anchor="w", justify="left",
+                 wraplength=self.P(530)).pack(fill="x", pady=(4, 0))
+
+        # --- карточка автосброса лимита OpenCode ---
+        ac = tk.Frame(inner, bg=CARD, highlightbackground=CARD_BORDER, highlightthickness=1, padx=16, pady=10)
+        ac.pack(fill="x", padx=16, pady=(0, 8))
+        tk.Label(ac, text="АВТОСБРОС ЛИМИТА OPENCODE", bg=CARD, fg=MUTED, font=(FONT, 10, "bold"),
+                 anchor="w").pack(fill="x", pady=(0, 4))
+        v["autopilot"] = tk.BooleanVar(value=bool(cfg.get("autopilot_enabled", True)))
+        wd["autopilot_cb"] = ttk.Checkbutton(
+            ac, text="Автоматически сбрасывать лимит DeepSeek V4.1 Flash 1214 Free",
+            variable=v["autopilot"], style="Dark.TCheckbutton")
+        wd["autopilot_cb"].pack(anchor="w", pady=(2, 0))
+        tk.Label(ac, text=("Программа следит за логом OpenCode. При ошибке «Free usage limit reached» "
+                           "меняет IP (сначала переподключением роутера, затем через локальный прокси), "
+                           "перезапускает службу OpenCode и повторно отправляет последний запрос. "
+                           "Логины, ссылки и тексты запросов в журнал не пишутся. Журнал: "
+                           "logs/autopilot.log в папке данных."),
                  bg=CARD, fg=MUTED, font=(FONT, 9), anchor="w", justify="left",
                  wraplength=self.P(530)).pack(fill="x", pady=(4, 0))
 
@@ -1413,11 +1535,16 @@ class App:
             try:
                 key = label_to_key.get(v["driver_label"].get(), "keenetic")
                 proto_cb = wd["protocol"]
+                busy = bool(self._settings_busy)
                 if key == "none":
                     proto_cb.configure(state="disabled")
+                    wd["reset_method"].configure(state="disabled")
                     for name in ("host", "iface", "wan", "login", "password", "ssh_key", "telnet_port",
-                                 "ssh_port", "status_cmd", "up_cmd", "down_cmd"):
+                                 "ssh_port", "status_cmd", "up_cmd", "down_cmd", "wan_down_cmd",
+                                 "wan_up_cmd", "reboot_cmd"):
                         wd[name].configure(state="disabled")
+                    wd["find_btn"].configure(state="disabled")
+                    wd["found"].configure(state="disabled")
                     wd["check_btn"].configure(state="disabled")
                     return
                 if key == "keenetic":
@@ -1431,18 +1558,23 @@ class App:
                     proto = "ssh"
                 for name in ("host", "iface", "wan", "login", "password"):
                     wd[name].configure(state="normal")
+                wd["reset_method"].configure(state="readonly")
                 wd["telnet_port"].configure(state="normal" if (key == "keenetic" and proto == "telnet")
                                             else "disabled")
                 for name in ("ssh_port", "ssh_key"):
                     wd[name].configure(state="normal" if proto == "ssh" else "disabled")
-                for name in ("status_cmd", "up_cmd", "down_cmd"):
+                for name in ("status_cmd", "up_cmd", "down_cmd", "wan_down_cmd", "wan_up_cmd",
+                             "reboot_cmd"):
                     wd[name].configure(state="normal" if key == "ssh" else "disabled")
-                wd["check_btn"].configure(state="normal")
+                wd["find_btn"].configure(state="disabled" if busy else "normal")
+                wd["found"].configure(state="readonly" if (v.get("_found_ips") and not busy) else "disabled")
+                wd["check_btn"].configure(state="disabled" if busy else "normal")
             finally:
                 syncing["busy"] = False
 
         v["driver_label"].trace_add("write", sync)
         v["protocol"].trace_add("write", sync)
+        self._settings_sync = sync
         sync()
 
         # Ограничиваем высоту области карточек высотой экрана; если всё помещается —
@@ -1494,8 +1626,15 @@ class App:
                               ("wan", "router_wan_interface"),
                               ("login", "router_login"), ("ssh_key", "router_ssh_key"),
                               ("status_cmd", "router_status_cmd"), ("up_cmd", "router_up_cmd"),
-                              ("down_cmd", "router_down_cmd")):
+                              ("down_cmd", "router_down_cmd"),
+                              ("wan_down_cmd", "router_wan_down_cmd"),
+                              ("wan_up_cmd", "router_wan_up_cmd"),
+                              ("reboot_cmd", "router_reboot_cmd")):
             cand[cfg_key] = v[name].get().strip()
+        reset_label = v["reset_label"].get() if "reset_label" in v else ""
+        reset_method = next((k for k, label in common.ROUTER_RESET_LABELS.items()
+                             if label == reset_label), "internet")
+        cand["router_reset_method"] = reset_method
         cand["router_password"] = v["password"].get()
         for name, cfg_key, default in (("telnet_port", "router_telnet_port", 23),
                                        ("ssh_port", "router_ssh_port", 22)):
@@ -1516,6 +1655,8 @@ class App:
         cand["reserve_subscription_urls"] = reserve_list
         cand["update_repo"] = v["update_repo"].get().strip()
         cand["auto_update"] = bool(v["auto_update"].get())
+        if "autopilot" in v:
+            cand["autopilot_enabled"] = bool(v["autopilot"].get())
         if key != "none":
             if not cand["router_host"]:
                 raise ValueError("Укажите адрес роутера.")
@@ -1534,34 +1675,205 @@ class App:
             if not _re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", slug):
                 raise ValueError("Репозиторий обновлений указывается как owner/repo (например ivanov/ip-changer).")
             cand["update_repo"] = slug
+        # Сохраняем изменённые поля активного роутера в список профилей routers[],
+        # чтобы load_config() не затёр их старым профилем.
+        cand = common.update_active_router_profile(cand)
         return cand
 
+    def _set_settings_busy(self, busy: bool, text: str | None = None) -> None:
+        """Блокирует кнопки настроек роутера на время поиска/проверки и обновляет подпись."""
+        self._settings_busy = bool(busy)
+        lbl = self._settings_check_label
+        if lbl is not None:
+            try:
+                if text is not None:
+                    lbl.configure(text=text, fg=CYAN)
+            except tk.TclError:
+                pass
+        cb = getattr(self, "_settings_sync", None)
+        if callable(cb):
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def _settings_find_router(self) -> None:
+        """Ищет роутеры в локальной сети и сразу настраивает выбранный (если есть логин/пароль)."""
+        if self._settings_win is None or self._settings_busy:
+            return
+        v = self._settings_vars
+        if not v:
+            return
+        login = v["login"].get().strip()
+        password = v["password"].get()
+        ssh_key = v["ssh_key"].get().strip() if "ssh_key" in v else ""
+        host = v["host"].get().strip()
+        base_cfg = dict(self.cfg)
+        self._set_settings_busy(True, "Ищу роутеры в локальной сети…")
+
+        def progress(text: str) -> None:
+            self.q.put(("router_setup", {"progress": text}))
+
+        def worker():
+            try:
+                routers = router_setup.discover_routers(progress=progress)
+            except Exception as exc:
+                log.info("Поиск роутеров не удался: %s", str(exc)[:160])
+                routers = []
+            chosen = None
+            if routers:
+                # Если введённый адрес есть среди найденных — берём его, иначе лучший.
+                chosen = next((r for r in routers if r.get("ip") == host), None) or routers[0]
+                host_use = chosen["ip"]
+            else:
+                host_use = host
+            data: dict = {"routers": routers, "host": host_use, "found": chosen, "check": False}
+            if host_use and login and (password or ssh_key):
+                probe = dict(base_cfg)
+                probe.update({"router_host": host_use, "router_login": login,
+                              "router_password": password, "router_ssh_key": ssh_key})
+                if chosen and chosen.get("driver") == "openwrt":
+                    probe["router_protocol"] = "ssh"
+                data["setup"] = router_setup.auto_configure_router(
+                    probe, host=host_use, routers=routers, progress=progress)
+            else:
+                data["need_creds"] = True
+            self.q.put(("router_setup", data))
+
+        threading.Thread(target=worker, name="RouterDiscovery", daemon=True).start()
+
+    def _apply_router_fields(self, setup: dict) -> bool:
+        """Переносит результат автонастройки в поля окна настроек. Пароли не трогает."""
+        if not setup or not setup.get("ok") or not setup.get("fields"):
+            return False
+        fields = setup.get("fields") or {}
+        v = self._settings_vars
+        if not v:
+            return False
+        key_to_label = dict(common.ROUTER_DRIVER_LABELS)
+        drv = fields.get("router_driver")
+        if drv in key_to_label and "driver_label" in v:
+            v["driver_label"].set(key_to_label[drv])
+        if fields.get("router_protocol") in ("telnet", "ssh") and "protocol" in v:
+            v["protocol"].set(fields["router_protocol"])
+        mapping = {"router_host": "host", "router_interface": "iface",
+                   "router_wan_interface": "wan", "router_telnet_port": "telnet_port",
+                   "router_ssh_port": "ssh_port"}
+        for key, vname in mapping.items():
+            if vname in v and fields.get(key) not in (None, ""):
+                v[vname].set(str(fields[key]))
+        cb = getattr(self, "_settings_sync", None)
+        if callable(cb):
+            try:
+                cb()
+            except Exception:
+                pass
+        return True
+
+    def _on_router_setup(self, data: dict) -> None:
+        """Результат поиска роутера / проверки связи (приходит из рабочего потока)."""
+        if "progress" in data and "routers" not in data and "setup" not in data:
+            lbl = self._settings_check_label
+            if lbl is not None and self._settings_win is not None:
+                try:
+                    lbl.configure(text=str(data.get("progress") or ""), fg=CYAN)
+                except tk.TclError:
+                    pass
+            return
+        win = self._settings_win
+        v = self._settings_vars
+        if win is None or not v:
+            self._settings_busy = False
+            return
+        routers = data.get("routers")
+        if isinstance(routers, list):
+            v["_found_ips"] = [str(r.get("ip") or "") for r in routers if r.get("ip")]
+            v["_found_info"] = {str(r.get("ip")): r for r in routers}
+            v["_found_map"] = {str(r.get("label") or ""): str(r.get("ip") or "") for r in routers}
+            cb = self._settings_widgets.get("found")
+            if cb is not None:
+                try:
+                    cb.configure(values=[str(r.get("label") or r.get("ip")) for r in routers])
+                except tk.TclError:
+                    pass
+        chosen = data.get("found")
+        if isinstance(chosen, dict) and chosen.get("ip"):
+            v["host"].set(str(chosen["ip"]))
+            v["found"].set(str(chosen.get("label") or router_setup.router_label(chosen)))
+        setup = data.get("setup")
+        applied = self._apply_router_fields(setup) if setup else False
+        text = ""
+        color = CYAN
+        if setup:
+            ok = bool(setup.get("ok")) and applied
+            text = str(setup.get("message") or ("Роутер настроен." if ok else "Не удалось настроить роутер."))
+            if ok:
+                color = GOLD if setup.get("warn") else GREEN_DARK
+                if data.get("check"):
+                    self._append_log("ok", "Роутер: " + text)
+            else:
+                color = "#FCA5A5"
+        elif data.get("need_creds"):
+            if isinstance(chosen, dict):
+                text = (f"Найден: {chosen.get('label')}. Введите логин и пароль и нажмите "
+                        "«Проверить связь и настроить».")
+            else:
+                text = ("Роутеры в сети не найдены. Проверьте Wi-Fi/кабель или введите IP роутера "
+                        "вручную и нажмите «Проверить связь и настроить».")
+                color = GOLD
+        self._set_settings_busy(False, text or "")
+        lbl = self._settings_check_label
+        if lbl is not None:
+            try:
+                lbl.configure(fg=color)
+            except tk.TclError:
+                pass
+
     def _settings_check_router(self) -> None:
-        if self._settings_win is None:
+        if self._settings_win is None or self._settings_busy:
             return
         try:
             cand = self._collect_settings()
         except ValueError as exc:
             self._on_settings_check({"text": str(exc), "ok": False})
             return
-        lbl = self._settings_check_label
-        if lbl is not None:
-            try:
-                lbl.configure(text="Проверяю связь с роутером…", fg=CYAN)
-            except tk.TclError:
-                pass
         driver = cand.get("router_driver")
+        if driver == "none":
+            self._on_settings_check({"text": "Режим «Только ПК»: роутер не используется, VPN только на компьютере.",
+                                     "ok": True})
+            return
+        self._set_settings_busy(True, "Проверяю роутер и настраиваю подключение…")
+        snapshot = dict(cand)
 
         def worker():
-            if driver == "none":
-                self.q.put(("settings_check",
-                            {"text": "Режим «Только ПК»: роутер не используется, VPN только на компьютере.", "ok": True}))
+            if driver in ("keenetic", "openwrt"):
+                try:
+                    res = router_setup.auto_configure_router(snapshot, host=snapshot.get("router_host"))
+                except Exception as exc:
+                    res = {"ok": False, "message": f"Ошибка проверки: {str(exc)[:220]}", "fields": {}}
+                if res.get("ok"):
+                    merged = dict(snapshot)
+                    merged.update(res.get("fields") or {})
+                    try:
+                        st = common.router_status(merged)
+                        state = "VPN включён" if st.get("on") else "VPN выключен"
+                        iface = merged.get("router_interface") or "-"
+                        res["message"] = (f"Связь есть: {state} (VPN-интерфейс {iface}). "
+                                          + (res.get("message") or ""))
+                    except Exception as exc:
+                        # Вход выполнен и роутер распознан, но состояние VPN-интерфейса
+                        # прочитать не удалось — показываем предупреждение, не теряя настройки.
+                        res["warn"] = str(exc)[:180]
+                        res["message"] = ((res.get("message") or "")
+                                          + f" Проверка VPN: {str(exc)[:180]}")
+                self.q.put(("router_setup", {"setup": res, "check": True}))
                 return
+            # «Другой роутер» — только проверка связи по заданным SSH-командам.
             try:
-                st = common.router_status(cand)
+                st = common.router_status(snapshot)
                 state = "VPN включён" if st.get("on") else "VPN выключен"
-                self.q.put(("settings_check",
-                            {"text": f"Связь есть: {state} (интерфейс {cand.get('router_interface')}).", "ok": True}))
+                text = f"Связь есть: {state} (VPN-интерфейс {snapshot.get('router_interface')})."
+                self.q.put(("settings_check", {"text": text, "ok": True}))
             except Exception as exc:
                 self.q.put(("settings_check", {"text": f"Нет связи: {str(exc)[:220]}", "ok": False}))
 
@@ -1570,11 +1882,101 @@ class App:
     def _on_settings_check(self, data: dict) -> None:
         lbl = self._settings_check_label
         if lbl is None or self._settings_win is None:
+            self._settings_busy = False
             return
         try:
             lbl.configure(text=str(data.get("text") or ""), fg=GREEN_DARK if data.get("ok") else "#FCA5A5")
         except tk.TclError:
             pass
+        # Сообщение пришло из рабочего потока — снимаем блокировку кнопок.
+        self._set_settings_busy(False)
+
+    # ------------------------------------------------------------------
+    # Фоновая автонастройка роутера (логин/пароль уже сохранены)
+    # ------------------------------------------------------------------
+    def _maybe_autoconfigure_router(self, announce: bool = False, reset: bool = False) -> None:
+        """Сама определяет тип роутера и интерфейсы, если они ещё не настроены.
+
+        Запускается после сохранения настроек и при старте программы. Пользователю
+        достаточно ввести логин и пароль — VPN- и WAN-интерфейс подставятся сами.
+        """
+        if self._destroyed or self._quitting or self._router_autoconfig_running:
+            return
+        if reset:
+            self._router_autoconfig_tried = False
+        if self._router_autoconfig_tried:
+            return
+        cfg = self.cfg
+        driver = common.router_driver(cfg)
+        if driver not in ("keenetic", "openwrt"):
+            return
+        if not (cfg.get("router_host") and cfg.get("router_login")
+                and (cfg.get("router_password") or cfg.get("router_ssh_key"))):
+            return
+        looks_unconfigured = (not cfg.get("router_wan_interface")
+                              or (driver == "openwrt"
+                                  and str(cfg.get("router_interface") or "Wireguard0") == "Wireguard0"))
+        if not looks_unconfigured:
+            return
+        self._router_autoconfig_tried = True
+        self._router_autoconfig_running = True
+        snapshot = dict(cfg)
+
+        def worker():
+            try:
+                res = router_setup.auto_configure_router(snapshot, host=snapshot.get("router_host"))
+            except Exception as exc:
+                res = {"ok": False, "message": str(exc)[:200], "fields": {}}
+            finally:
+                self._router_autoconfig_running = False
+            out = dict(res or {})
+            out["announce"] = bool(announce)
+            self.q.put(("router_autoconfig", out))
+
+        threading.Thread(target=worker, name="RouterAutoConfig", daemon=True).start()
+
+    def _on_router_autoconfig(self, data: dict) -> None:
+        if self._destroyed or self._quitting:
+            return
+        res = data or {}
+        if not res.get("ok") or not res.get("fields"):
+            msg = str(res.get("message") or "").strip()
+            if msg:
+                log.info("Автонастройка роутера: %s", msg)
+                if res.get("announce"):
+                    self._append_log("warn", "Роутер: " + msg)
+            return
+        fields = res.get("fields") or {}
+        cfg = dict(self.cfg)
+        changed = False
+        for key, value in fields.items():
+            if value not in (None, "") and cfg.get(key) != value:
+                cfg[key] = value
+                changed = True
+        cfg = common.update_active_router_profile(cfg)
+        try:
+            common.save_config(cfg)
+            new_cfg = common.load_config()
+        except Exception:
+            log.exception("Не удалось сохранить автонастройки роутера")
+            return
+        self.cfg.clear()
+        self.cfg.update(new_cfg)
+        try:
+            self.backend.update_config(new_cfg)
+        except Exception:
+            log.exception("Не удалось применить автонастройки роутера")
+        if changed or res.get("announce"):
+            parts: list[str] = []
+            if new_cfg.get("router_interface"):
+                parts.append(f"VPN-интерфейс {new_cfg['router_interface']}")
+            if new_cfg.get("router_wan_interface"):
+                parts.append(f"WAN {new_cfg['router_wan_interface']}")
+            drv = common.ROUTER_DRIVER_LABELS.get(common.router_driver(new_cfg), "")
+            tail = f" ({', '.join(parts)})" if parts else ""
+            self._append_log("ok", f"Роутер настроен автоматически: {drv}{tail}.")
+            log.info("Роутер настроен автоматически: %s%s", drv, tail)
+        self._schedule_redraw()
 
     def _save_settings(self) -> None:
         try:
@@ -1597,11 +1999,21 @@ class App:
             self.backend.update_config(new_cfg)
         except Exception:
             log.exception("Не удалось применить настройки")
+        try:
+            self._sync_autopilot(restart=True)
+        except Exception:
+            log.exception("Не удалось применить настройку автосброса лимита OpenCode")
         drv = common.router_driver(self.cfg)
         reserve_n = len([u for u in (self.cfg.get("reserve_subscription_urls") or []) if str(u).strip()])
         self._append_log("ok", f"Настройки сохранены (роутер: {common.ROUTER_DRIVER_LABELS.get(drv, drv)}; "
                                f"резервная подписка: {'задана' if reserve_n else 'не задана'}).")
         self._schedule_redraw()
+        # Если тип/интерфейсы ещё не определены — донастроим роутер в фоне
+        # (пользователю достаточно было ввести логин и пароль).
+        try:
+            self._maybe_autoconfigure_router(announce=True, reset=True)
+        except Exception:
+            log.debug("фоновая автонастройка роутера не запущена", exc_info=True)
         try:
             if not self.state.get("busy"):
                 self.backend.start_refresh()
@@ -1888,6 +2300,17 @@ class App:
                 f"Сменить IP: {self.hotkey_text}\nVPN роутера: {self.hotkey_router_text}"))
         except tk.TclError:
             pass
+        # Если логин/пароль роутера уже сохранены, а интерфейсы ещё не определены —
+        # определяем тип роутера и интерфейсы в фоне (один раз за запуск).
+        try:
+            self.root.after(1500, self._maybe_autoconfigure_router)
+        except tk.TclError:
+            pass
+        # Автосброс лимита OpenCode: фоновый наблюдатель за логом OpenCode.
+        try:
+            self.root.after(3500, self._sync_autopilot)
+        except tk.TclError:
+            pass
         # Автоматическая проверка обновлений: при каждом запуске (чтобы окно
         # «Обновить / Позже» появлялось при открытии приложения) и далее периодически.
         try:
@@ -1895,6 +2318,53 @@ class App:
             self.root.after(600_000, self._update_periodic_tick)
         except tk.TclError:
             pass
+
+    # ------------------------------------------------------------------
+    # Автосброс лимита OpenCode
+    # ------------------------------------------------------------------
+    def _stop_autopilot(self) -> None:
+        ctl = self._autopilot
+        if ctl is None:
+            return
+        try:
+            ctl.stop()
+        except Exception:
+            log.debug("не удалось остановить автопилот лимитов", exc_info=True)
+
+    def _sync_autopilot(self, restart: bool = False) -> None:
+        """Запускает/останавливает фоновый автосброс лимита OpenCode по настройке."""
+        if self._destroyed or self._quitting:
+            return
+        try:
+            import limit_autopilot
+        except Exception:
+            log.exception("Модуль автосброса лимита недоступен")
+            return
+        if self._autopilot is None:
+            self._autopilot = limit_autopilot.AutopilotController(echo=False)
+        ctl = self._autopilot
+        if not bool(self.cfg.get("autopilot_enabled", True)):
+            if ctl.is_running():
+                ctl.stop()
+                self._append_log("info", "Автосброс лимита OpenCode выключен.")
+            return
+        if ctl.is_running() and not restart:
+            return
+        if ctl.is_running():
+            ctl.stop()
+        conf: dict = {}
+        try:
+            conf = limit_autopilot.load_autopilot_config(common.data_dir())
+            timeout = float(conf.get("router_timeout", 240))
+        except Exception:
+            timeout = 240.0
+        router_fn = None
+        if bool(conf.get("router_first", True)):
+            router_fn = lambda: limit_autopilot.router_reset_via_app(timeout=timeout)
+        if ctl.start(self.cfg, router_reset_fn=router_fn):
+            self._append_log("info", "Автосброс лимита OpenCode включён: слежу за логом OpenCode.")
+        else:
+            self._append_log("warn", f"Автосброс лимита OpenCode не запущен ({ctl.status}).")
 
     # ------------------------------------------------------------------
     # Обновления
@@ -2234,6 +2704,7 @@ class App:
         self._quitting = True
         self._close_update_dialog()
         self._close_settings(force=True)
+        self._stop_autopilot()
         self.state.update(busy=True, busy_action="quit", status="Завершаю работу…", status_kind="work",
                           detail="Отключаю VPN компьютера и возвращаю VPN роутера в исходное состояние…")
         self._schedule_redraw()

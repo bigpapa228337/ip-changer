@@ -1,6 +1,9 @@
 # Личный конфиг с паролями и резервной подпиской — НИКОГДА не коммитить
 config.json
+config.json.tmp
 build_info.py
+payload/
+installer/_version.py
 
 # Сборка и кэши
 build/
@@ -18,6 +21,12 @@ bin/libcronet.dll
 bin/libcronet.so
 bin/wintun.dll
 bin/*.txt
+
+# Автопилот: локальные списки прокси/узлов и журналы
+autopilot.json
+autopilot.pid
+working.json
+autopilot_proxies.json
 
 # Android
 android/app/libs/

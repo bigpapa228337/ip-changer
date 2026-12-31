@@ -424,14 +424,14 @@ class SubscriptionStore:
             xhttp = sum(int(v) for k, v in skipped.items()
                         if str(k).lower().endswith((":xhttp", ":splithttp")))
             if xhttp:
-                info += f" · XHTTP не поддерживается sing-box: {_fmt_int(xhttp)}"
+                info += f" · неподдержанных XHTTP-ссылок: {_fmt_int(xhttp)}"
             log.info("Резервная подписка: %s узлов, источников %s, пропущено %s",
                      len(nodes), len(keys), skipped)
             if errors:
                 log.info("Резервная подписка: часть источников не скачалась: %s", "; ".join(errors[:2]))
             elif xhttp:
-                log.info("Резервная подписка: %s ссылок XHTTP пропущено — ядро sing-box не поддерживает XHTTP",
-                         xhttp)
+                log.info("Резервная подписка: %s XHTTP-ссылок пропущено (VLESS XHTTP поддерживается, "
+                         "проверьте формат ссылки)", xhttp)
             return nodes, info
 
     def _build_nodes(self, sources: list) -> tuple[list[tuple[dict, dict]], dict]:
@@ -772,6 +772,13 @@ class Backend:
         self.workdir = os.path.join(self._dir, "work")
         self.subs = SubscriptionStore(self._dir, cfg)
         self.wcache = WorkingCache(os.path.join(self._dir, "working.json"))
+        # Серверы, уже проверенные в этом запуске программы (сбрасывается только
+        # при перезапуске): ключи кандидатов и найденные рабочие серверы.
+        # Повторные нажатия «Сменить IP» не проверяют их заново.
+        self._probe_sessions: dict[str, dict] = {}
+        # IP выхода, уже использованные в этом запуске: повторно на тот же IP
+        # не подключаемся (лимит на нём уже исчерпан), даже после «Вернуть основной IP».
+        self._session_exit_ips: set[str] = set()
         self.core = CoreManager(self.singbox_exe, self.workdir)
 
         self.current_node: tuple[dict, dict, str] | None = None
@@ -1192,56 +1199,118 @@ class Backend:
                 self._log("warn", "IP после выключения VPN роутера не изменился за 24 с — продолжаю.")
         if baseline_ip:
             self.no_tunnel_ips.add(baseline_ip)
-        try:
-            wan = common.router_wan_name(self.cfg)
-        except Exception as exc:
-            raise BackendError(f"не удалось определить интернет-интерфейс на роутере ({_short(exc, 160)})")
-        self._log("info", f"Способ «Переподключить интернет»: переподключаю интернет на роутере "
-                          f"(интерфейс {wan}), текущий IP {baseline_ip or '?'}…")
-        self._emit_state(status="Переподключаю интернет…", status_kind="work",
-                         detail="Роутер заново подключается к провайдеру. VPN компьютера не используется.")
-        ok, err = common.router_reconnect_wan(self.cfg, wan)
-        if not ok:
-            raise BackendError(f"не удалось переподключить интернет на роутере ({err})")
-        if self.stop_event.is_set():
-            raise BackendError("операция отменена")
-        self._emit_state(status="Жду, пока интернет снова появится…", status_kind="work",
-                         detail="Обычно занимает 10–40 секунд.")
-        new_ip: str | None = None
-        deadline = time.monotonic() + 65.0
-        while time.monotonic() < deadline and not self.stop_event.is_set():
+        method = str(self.cfg.get("router_reset_method") or "internet").strip().lower()
+        if method not in ("internet", "reboot", "auto"):
+            method = "internet"
+
+        def wait_net(seconds: float, status_text: str, detail_text: str) -> str | None:
+            self._emit_state(status=status_text, status_kind="work", detail=detail_text)
+            found: str | None = None
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline and not self.stop_event.is_set():
+                try:
+                    ip = get_public_ip(4.0)
+                except Exception:
+                    ip = None
+                if ip:
+                    found = ip
+                    break
+                time.sleep(1.0)
+            return found
+
+        def do_wan() -> str | None:
             try:
-                ip = get_public_ip(4.0)
-            except Exception:
-                ip = None
-            if ip:
-                new_ip = ip
-                break
-            time.sleep(1.0)
+                wan = common.router_wan_name(self.cfg)
+            except Exception as exc:
+                raise BackendError(f"не удалось определить интернет-интерфейс на роутере ({_short(exc, 160)})")
+            self._log("info", f"Способ «Переподключить интернет»: переподключаю интернет на роутере "
+                              f"(интерфейс {wan}), текущий IP {baseline_ip or '?'}…")
+            self._emit_state(status="Переподключаю интернет…", status_kind="work",
+                             detail="Роутер заново подключается к провайдеру. VPN компьютера не используется.")
+            ok, err = common.router_reconnect_wan(self.cfg, wan)
+            if not ok:
+                raise BackendError(f"не удалось переподключить интернет на роутере ({err})")
+            if self.stop_event.is_set():
+                raise BackendError("операция отменена")
+            return wait_net(65.0, "Жду, пока интернет снова появится…", "Обычно занимает 10–40 секунд.")
+
+        def do_reboot() -> str | None:
+            self._log("info", f"Перезагружаю роутер ({common.router_driver(self.cfg)}), "
+                              f"текущий IP {baseline_ip or '?'}…")
+            self._emit_state(status="Перезагружаю роутер…", status_kind="work",
+                             detail="Если переподключение не меняет IP, помогает перезагрузка. Обычно 1–2 минуты.")
+            ok, err = common.router_reboot(self.cfg)
+            if not ok:
+                raise BackendError(f"не удалось перезагрузить роутер ({err})")
+            self.router_auto_on = False
+            self._save_runtime(router_auto_on=False)
+            self._emit_state(router_on=None, router_auto_on=False)
+            if self.stop_event.is_set():
+                raise BackendError("операция отменена")
+            return wait_net(200.0, "Жду перезагрузку роутера…",
+                            "Роутер загружается и заново подключается к провайдеру.")
+
+        used_reboot = method == "reboot"
+        new_ip: str | None = do_reboot() if used_reboot else do_wan()
+        if (method == "auto" and not self.stop_event.is_set()
+                and (not new_ip or (baseline_ip and new_ip == baseline_ip))):
+            if new_ip:
+                self._log("warn", f"После переподключения IP остался прежним ({new_ip}) — перезагружаю роутер…")
+            else:
+                self._log("warn", "После переподключения интернет не вернулся — пробую перезагрузить роутер…")
+            used_reboot = True
+            try:
+                new_ip = do_reboot()
+            except BackendError as exc:
+                if new_ip:
+                    self._log("warn", f"Перезагрузка роутера не удалась: {_short(exc, 160)}")
+                else:
+                    raise
         if self.stop_event.is_set():
             raise BackendError("операция отменена")
         if not new_ip:
             raise BackendError(
-                "интернет на роутере не вернулся за 65 секунд — проверьте роутер и подключение к провайдеру"
+                "интернет на роутере не вернулся за отведённое время — проверьте роутер и подключение к провайдеру"
             )
         self.no_tunnel_ips.add(new_ip)
         changed = bool(baseline_ip) and new_ip != baseline_ip
+        how = "перезагрузка роутера" if used_reboot else "провайдер (роутер)"
         if changed:
-            detail = f"{baseline_ip} → {new_ip} · провайдер (роутер)"
-            self._log("ok", f"Интернет переподключён (роутер): IP изменился {baseline_ip} → {new_ip}.")
+            detail = f"{baseline_ip} → {new_ip} · {how}"
+            self._log("ok", f"Сброс IP на роутере ({how}): {baseline_ip} → {new_ip}.")
             msg = f"Новый IP: {new_ip}"
         else:
-            detail = f"IP не изменился: {new_ip} · провайдер (роутер)"
-            self._log("ok", f"Интернет переподключён (роутер). IP остался прежним: {new_ip}.")
-            msg = f"Интернет переподключён. IP остался прежним: {new_ip}"
+            detail = f"IP не изменился: {new_ip} · {how}"
+            self._log("ok", f"Сброс IP на роутере ({how}). IP остался прежним: {new_ip}.")
+            msg = f"Роутер переподключён. IP остался прежним: {new_ip}"
+        status_done = "Готово: роутер перезагружен" if used_reboot else "Готово: интернет переподключён"
         self._emit_state(
             public_ip=new_ip, geo=None, geo_loading=True, pc_connected=False, exit_ip=None,
             auto_transport=False, server_label="", server_addr="",
-            status="Готово: интернет переподключён", status_kind="ok", detail=detail,
+            status=status_done, status_kind="ok", detail=detail,
         )
         self._schedule_geo(new_ip)
-        self._notify("Интернет переподключён", msg)
+        self._notify("Роутер перезагружен" if used_reboot else "Интернет переподключён", msg)
         self._sound("on")
+
+    def _probe_session(self, scope: str) -> dict:
+        """Состояние проверок серверов за текущий запуск для маршрута scope.
+
+        scope: "direct" — проверка с IP провайдера, "router" — через VPN роутера.
+        Хранится только в памяти процесса: после перезапуска серверы проверяются заново.
+        """
+        return self._probe_sessions.setdefault(scope, {"tested": set(), "working": []})
+
+    def _session_cached_result(self, session: dict, forbidden: set[str]):
+        """Ранее найденный в этом запуске рабочий сервер (без повторной проверки)."""
+        for item in list(session.get("working") or []):
+            try:
+                ob, meta, ip = item
+            except Exception:
+                continue
+            if ip and ip not in forbidden:
+                return ob, meta, ip
+        return None
 
     # ---- смена IP ----
     def _change_ip_worker(self, reason: str) -> None:
@@ -1255,6 +1324,8 @@ class Backend:
         router_on: bool | None = snap.get("router_on")
         forbidden: set[str] = set()
         tested_keys: set[str] = set()
+        session: dict | None = None
+        probed_before: set[str] = set()
         success = False
         try:
             self._health_fail = 0
@@ -1384,12 +1455,23 @@ class Backend:
             self._log("info", f"{sub_info}. Ищу рабочий сервер…")
 
             # 4. Кандидаты и параллельная проверка.
-            forbidden = set(self.no_tunnel_ips)
+            forbidden = set(self.no_tunnel_ips) | set(self._session_exit_ips)
             forbidden.add(baseline_ip)
             if old_exit:
                 forbidden.add(old_exit)
             if self.stop_event.is_set():
                 raise BackendError("операция отменена")
+
+            def check_summary(tk: set, kk: set, before: set) -> tuple[str, bool]:
+                """Текст «проверено X из Y» и признак «новых проверок не было»."""
+                checked_n = len(tk & kk) if kk else len(tk)
+                total_n = len(kk) if kk else checked_n
+                new_n = len((tk - before) & kk) if kk else len(tk - before)
+                reused_n = max(0, checked_n - new_n)
+                text = f"проверено {checked_n} из {total_n}" if total_n else "проверено 0"
+                if reused_n:
+                    text += f", повторно не проверялись: {reused_n}"
+                return text, bool(kk) and new_n == 0
 
             ordered = self._ordered_candidates(nodes, forbidden)
             # Все уникальные кандидаты, которые вообще рассматривались (бесплатные +
@@ -1401,9 +1483,9 @@ class Backend:
                     known_keys.add(meta.get("key") or subcore.node_key(ob))
 
             remember(ordered)
+            prev_key = ""
             if prev_node:
-                pk = prev_node[1].get("key") or subcore.node_key(prev_node[0])
-                tested_keys.add(pk)
+                prev_key = prev_node[1].get("key") or subcore.node_key(prev_node[0])
             workers = int(self.cfg.get("probe_workers", 14))
             ptimeout = float(self.cfg.get("probe_timeout_sec", 4.0))
             base_port = random.randint(24500, 29000)
@@ -1504,6 +1586,16 @@ class Backend:
                         self.current_node = (ob, meta, exit_ip)
                         self.current_exit_ip = exit_ip
                         self.wcache.add(ob, meta, exit_ip)
+                        self._session_exit_ips.add(exit_ip)
+                        if session is not None:
+                            # Запоминаем рабочий сервер за запуск: следующее нажатие
+                            # «Сменить IP» сможет подключиться к нему без повторной проверки
+                            # (если его IP выхода ещё не использован в этом запуске).
+                            this_key = meta.get("key") or subcore.node_key(ob)
+                            kept = [it for it in session["working"]
+                                    if (it[1].get("key") or subcore.node_key(it[0])) != this_key]
+                            kept.insert(0, (ob, meta, exit_ip))
+                            session["working"][:] = kept[:12]
                         self._emit_state(
                             pc_connected=True, exit_ip=exit_ip, public_ip=exit_ip,
                             geo=None, geo_loading=True, auto_transport=bool(transport_router),
@@ -1564,36 +1656,59 @@ class Backend:
                 # CIDR) — они как раз рассчитаны на прямое подключение через
                 # российских провайдеров, затем остальную подписку. Проверяем
                 # заметно больше серверов, чем раньше (раньше было всего 14).
+                session = self._probe_session("direct")
+                tested_keys = session["tested"]
+                if prev_key:
+                    tested_keys.add(prev_key)
+                probed_before = set(tested_keys)
+                result = self._session_cached_result(session, forbidden)
+                if result is not None:
+                    self._log("info", f"В этом запуске уже найден рабочий сервер "
+                                      f"{result[1].get('server')}:{result[1].get('port')} → {result[2]} — "
+                                      "подключаюсь без повторной проверки.")
                 skip_direct = (time.time() - self.direct_blocked_at) < 300
                 if not skip_direct:
                     ordered[:] = self._ordered_candidates(nodes, forbidden, prefer_extra=True)
-                    direct_workers = min(20, workers + 4)
-                    result = probe(220, "Проверяю серверы напрямую…",
-                                   "Параллельная проверка бесплатных серверов (белые списки, VLESS/Reality)…",
-                                   probe_workers=direct_workers)
-                    if self.stop_event.is_set():
-                        raise BackendError("операция отменена")
+                    if result is None:
+                        direct_workers = min(20, workers + 4)
+                        result = probe(220, "Проверяю серверы напрямую…",
+                                       "Параллельная проверка бесплатных серверов (белые списки, VLESS/Reality)…",
+                                       probe_workers=direct_workers)
+                        if self.stop_event.is_set():
+                            raise BackendError("операция отменена")
                     if result is None:
                         self.direct_blocked_at = time.time()
                         self._save_runtime(direct_blocked_at=self.direct_blocked_at)
                         self._log("warn", "Прямая проверка не нашла рабочих серверов "
-                                          f"(проверено {len(tested_keys & known_keys)} из {len(known_keys)}).")
+                                          f"(проверено {len(tested_keys & known_keys)} из {len(known_keys)}, "
+                                          f"новых проверок: {len((tested_keys - probed_before) & known_keys)}).")
                 if result is None:
                     result = reserve_probe()
                 if result is None:
+                    checked_txt, no_new = check_summary(tested_keys, known_keys, probed_before)
+                    if no_new:
+                        raise BackendError(
+                            f"все серверы уже проверены в этом запуске ({checked_txt}) — "
+                            "перезапустите программу, чтобы проверить их заново."
+                        )
                     if router_off_mode:
                         raise BackendError(
-                            f"серверы недоступны (проверено {len(tested_keys & known_keys)} из {len(known_keys)}). "
+                            f"серверы недоступны ({checked_txt}). "
                             "Бесплатные серверы часто меняются — попробуйте ещё раз через минуту. "
                             "Для «Двойного VPN» подключите роутер в настройках."
                         )
                     raise BackendError(
                         "напрямую серверы недоступны. Выберите способ «Двойной VPN» — программа сама "
-                        "включит VPN роутера и сменит IP."
+                        f"включит VPN роутера и сменит IP ({checked_txt})."
                     )
                 transport_router = False
             else:
                 # Режим «Двойной VPN»: VPN компьютера идёт через VPN роутера.
+                session = self._probe_session("router")
+                tested_keys = session["tested"]
+                if prev_key:
+                    tested_keys.add(prev_key)
+                probed_before = set(tested_keys)
                 if not transport_router:
                     # VPN роутера выключен — включаем его сами (выбран способ «Двойной VPN»).
                     self._enable_router_transport(baseline_ip, forbidden)
@@ -1601,6 +1716,12 @@ class Backend:
                     router_on = True
                     if self.stop_event.is_set():
                         raise BackendError("операция отменена")
+                if result is None:
+                    result = self._session_cached_result(session, forbidden)
+                    if result is not None:
+                        self._log("info", f"В этом запуске уже найден рабочий сервер "
+                                          f"{result[1].get('server')}:{result[1].get('port')} → {result[2]} — "
+                                          "подключаюсь без повторной проверки.")
                 if result is None:
                     result = probe(70, "Проверяю серверы через VPN роутера…",
                                    "VPN роутера включён как транспорт. Идёт параллельная проверка…")
@@ -1616,17 +1737,20 @@ class Backend:
                 connect_result(reserve_probe())
 
             if not success:
-                checked = len(tested_keys & known_keys) if known_keys else len(tested_keys)
-                total = len(known_keys) if known_keys else checked
-                checked_txt = f"проверено {checked} из {total}" if total else "проверено 0"
+                checked_txt, no_new = check_summary(tested_keys, known_keys, probed_before)
+                if no_new:
+                    raise BackendError(
+                        f"все серверы уже проверены в этом запуске ({checked_txt}) — "
+                        "перезапустите программу, чтобы проверить их заново."
+                    )
                 if transport_router:
                     raise BackendError(
                         f"не удалось найти рабочий сервер ({checked_txt}). "
-                        "Бесплатные серверы часто меняются — попробуйте ещё раз через минуту"
+                        "Бесплатные серверы часто меняются — попробуйте ещё раз через минуту."
                     )
                 raise BackendError(
                     f"не удалось найти рабочий сервер ({checked_txt}). "
-                    "Попробуйте ещё раз через минуту"
+                    "Попробуйте ещё раз через минуту."
                 )
 
         except Exception as exc:

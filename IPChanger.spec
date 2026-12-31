@@ -12,13 +12,14 @@ def _opt(path, target):
 
 datas = [('assets/app.ico', 'assets')]
 datas += _opt('bin/sing-box.exe', 'bin')
-datas += _opt('bin/libcronet.dll', 'bin')
 datas += _opt('bin/wintun.dll', 'bin')
 datas += _opt('bin/LICENSE-sing-box.txt', 'bin')
 
 hiddenimports = [
     'pystray._win32',
     'updater',
+    'router_setup',
+    'limit_autopilot',
     'paramiko',
     'bcrypt',
     'nacl',
