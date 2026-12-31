@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=IP Changer
+Name[ru]=IP Changer
+Comment=Смена публичного IP (только для сброса лимита DeepSeek)
+Comment[en]=Public IP changer (only for DeepSeek limit reset)
+Exec=@APP_DIR@/IPChanger
+Icon=@APP_DIR@/assets/app.png
+Terminal=false
+Categories=Network;Utility;
+StartupNotify=true
+StartupWMClass=IPChanger

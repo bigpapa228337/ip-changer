@@ -1,0 +1,258 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  SINGBOX_VERSION: "1.14.12"
+  WINTUN_VERSION: "0.14.1"
+  LIBBOX_VERSION: "1.14.12"
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        shell: bash
+        run: |
+          set -e
+          APP_VER=$(python3 - <<'PY'
+          import re
+          s = open('common.py', encoding='utf-8').read()
+          print(re.search(r"APP_VERSION\s*=\s*['\"]([^'\"]+)", s).group(1))
+          PY
+          )
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            VER="${TAG#v}"
+            if [ "$VER" != "$APP_VER" ]; then
+              echo "::error::Тег $TAG не совпадает с APP_VERSION=$APP_VER в common.py"
+              exit 1
+            fi
+          else
+            VER="$APP_VER"
+            TAG="v$VER"
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Версия: $VER, тег: $TAG"
+
+  windows:
+    needs: meta
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip pyinstaller pillow pystray paramiko
+      - name: Download sing-box and wintun
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path bin, dl | Out-Null
+          $sbUrl = "https://github.com/SagerNet/sing-box/releases/download/v$env:SINGBOX_VERSION/sing-box-$env:SINGBOX_VERSION-windows-amd64.zip"
+          Invoke-WebRequest -Uri $sbUrl -OutFile dl/sing-box-win.zip
+          Expand-Archive dl/sing-box-win.zip -DestinationPath dl/sb -Force
+          $root = Get-ChildItem dl/sb -Directory | Select-Object -First 1
+          Copy-Item (Join-Path $root.FullName "sing-box.exe") bin/sing-box.exe
+          Copy-Item (Join-Path $root.FullName "libcronet.dll") bin/libcronet.dll
+          Copy-Item (Join-Path $root.FullName "LICENSE") bin/LICENSE-sing-box.txt
+          Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-$env:WINTUN_VERSION.zip" -OutFile dl/wintun.zip
+          Expand-Archive dl/wintun.zip -DestinationPath dl/wintun -Force
+          Copy-Item "dl/wintun/wintun/bin/amd64/wintun.dll" bin/wintun.dll
+          Get-ChildItem bin | Format-Table Name, Length
+      - name: build_info.py
+        shell: bash
+        run: echo "UPDATE_REPO = \"${GITHUB_REPOSITORY}\"" > build_info.py
+      - name: Build exe
+        run: python -m PyInstaller --noconfirm --clean IPChanger.spec
+      - name: Rename artifact
+        shell: pwsh
+        run: |
+          $name = "IPChanger-${{ needs.meta.outputs.version }}-windows-x64.exe"
+          Move-Item dist/IPChanger.exe "dist/$name" -Force
+          Get-Item "dist/$name" | Format-List Name, Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/IPChanger-*-windows-x64.exe
+          if-no-files-found: error
+
+  linux:
+    needs: meta
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          set -e
+          sudo apt-get update
+          sudo apt-get install -y python3-tk tk libtk8.6 libtcl8.6
+          python -m pip install --upgrade pip pyinstaller pillow paramiko
+      - name: Download sing-box (linux-amd64, glibc)
+        run: |
+          set -e
+          mkdir -p bin dl
+          URL="https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VERSION}/sing-box-${SINGBOX_VERSION}-linux-amd64.tar.gz"
+          curl -fsSL -o dl/sing-box.tar.gz "$URL"
+          tar -xzf dl/sing-box.tar.gz -C dl
+          root=$(ls -d dl/sing-box-*/ | head -n1)
+          cp "$root/sing-box" bin/sing-box
+          cp "$root/libcronet.so" bin/libcronet.so
+          cp "$root/LICENSE" bin/LICENSE-sing-box.txt
+          chmod +x bin/sing-box
+          ls -l bin
+      - name: build_info.py
+        run: echo "UPDATE_REPO = \"${GITHUB_REPOSITORY}\"" > build_info.py
+      - name: Build IPChanger (PyInstaller)
+        run: python -m PyInstaller --noconfirm --clean IPChanger-linux.spec
+      - name: Package tar.gz
+        run: |
+          set -e
+          VER="${{ needs.meta.outputs.version }}"
+          NAME="IPChanger-${VER}-linux-x64"
+          rm -rf "dist/$NAME"
+          mkdir -p "dist/$NAME/bin" "dist/$NAME/assets"
+          cp dist/IPChanger "dist/$NAME/IPChanger"
+          cp bin/sing-box bin/libcronet.so bin/LICENSE-sing-box.txt "dist/$NAME/bin/"
+          cp assets/app.ico "dist/$NAME/assets/"
+          if [ -f assets/app.png ]; then cp assets/app.png "dist/$NAME/assets/"; fi
+          cp install.sh IPChanger.desktop README.txt "dist/$NAME/"
+          chmod +x "dist/$NAME/install.sh" "dist/$NAME/IPChanger" "dist/$NAME/bin/sing-box"
+          tar -C dist -czf "dist/$NAME.tar.gz" "$NAME"
+          ls -l "dist/$NAME.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/IPChanger-*-linux-x64.tar.gz
+          if-no-files-found: error
+
+  android:
+    needs: meta
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-35 build-tools;35.0.0 platform-tools"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - name: Download libbox.aar
+        run: |
+          set -e
+          mkdir -p android/app/libs
+          curl -fsSL -o android/app/libs/libbox.aar \
+            "https://github.com/singbox-libbox/libbox-android/releases/download/${LIBBOX_VERSION}/libbox.aar"
+          ls -l android/app/libs/libbox.aar
+      - name: Prepare signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -e
+          if [ -n "${ANDROID_KEYSTORE_BASE64}" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+            echo "Keystore из секрета подключён."
+          else
+            echo "Секрет ANDROID_KEYSTORE_BASE64 не задан — APK будет подписан отладочным ключом."
+          fi
+      - name: Build APK
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -e
+          gradle -p android assembleRelease --no-daemon -PupdateRepo="${GITHUB_REPOSITORY}"
+          APK=$(ls android/app/build/outputs/apk/release/*.apk | head -n1)
+          cp "$APK" "IPChanger-${{ needs.meta.outputs.version }}-android.apk"
+          ls -l "IPChanger-${{ needs.meta.outputs.version }}-android.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: IPChanger-*-android.apk
+          if-no-files-found: error
+
+  release:
+    needs: [meta, windows, linux, android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums and latest.json
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          set -e
+          cd dist
+          ls -la
+          sha256sum IPChanger-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          python3 - <<'PY'
+          import datetime, glob, hashlib, json, os
+          ver = os.environ["VERSION"]
+          tag = os.environ["TAG"]
+          notes = ""
+          for cand in ("RELEASE_NOTES.md", "../RELEASE_NOTES.md"):
+              if os.path.isfile(cand):
+                  notes = open(cand, encoding="utf-8").read().strip()
+                  break
+          assets = {}
+          def entry(pattern, key):
+              files = glob.glob(pattern)
+              if not files:
+                  return
+              p = files[0]
+              h = hashlib.sha256(open(p, "rb").read()).hexdigest()
+              assets[key] = {"name": os.path.basename(p), "url": os.path.basename(p), "sha256": h, "size": os.path.getsize(p)}
+          entry("IPChanger-%s-windows-x64.exe" % ver, "windows")
+          entry("IPChanger-%s-linux-x64.tar.gz" % ver, "linux")
+          entry("IPChanger-%s-android.apk" % ver, "android")
+          now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+          data = {"version": ver, "tag": tag, "notes": notes or ("IP Changer " + ver), "published_at": now, "assets": assets}
+          open("latest.json", "w", encoding="utf-8").write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+          print(open("latest.json", encoding="utf-8").read())
+          PY
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -e
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            NOTES=(--notes "IP Changer $VERSION — Windows / Linux / Android. Бесплатные серверы: никуда не входите, только сброс лимита DeepSeek. Файлы и SHA256SUMS.txt — во вложениях.")
+            if [ -f RELEASE_NOTES.md ]; then
+              NOTES=(--notes-file RELEASE_NOTES.md)
+            fi
+            gh release create "$TAG" dist/* \
+              --title "IP Changer $VERSION" \
+              "${NOTES[@]}" \
+              --latest
+          fi

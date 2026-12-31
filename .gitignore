@@ -1,0 +1,38 @@
+# Личный конфиг с паролями и резервной подпиской — НИКОГДА не коммитить
+config.json
+build_info.py
+
+# Сборка и кэши
+build/
+dist/
+__pycache__/
+*.pyc
+*.pyo
+*.spec.bak
+*.log
+
+# Ядро и бинарники (скачиваются CI из официальных релизов)
+bin/sing-box.exe
+bin/sing-box
+bin/libcronet.dll
+bin/libcronet.so
+bin/wintun.dll
+bin/*.txt
+
+# Android
+android/app/libs/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/*.keystore
+android/*.jks
+android/app/release/
+android/app/debug/
+android/.idea/
+*.iml
+
+# ОС
+Thumbs.db
+.DS_Store
+desktop.ini
